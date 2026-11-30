@@ -220,13 +220,15 @@ def push_sell_signal(mint: str, symbol: str, action: str, reason: str):
 def run_exit_watchdog():
     print("[Bot E] Flow-based exit watchdog starting...")
 
-    # mint → ExitMetricState
     exit_states: dict[str, ExitMetricState] = {}
+    exiting_mints: set[str] = set()          # ← NEW: mints we have already sent FULL_EXIT for
+    last_signal_ts: dict[str, int] = {}      # ← NEW: simple per-mint cooldown
     tick_idx = 0
+
 
     while True:
         try:
-            # Refresh open positions every few seconds
+            # Refresh open positions
             positions = load_open_positions()
             open_mints = {p["mint"] for p in positions if p.get("mint")}
 
@@ -234,17 +236,20 @@ def run_exit_watchdog():
             for m in list(exit_states.keys()):
                 if m not in open_mints:
                     del exit_states[m]
+                    exiting_mints.discard(m)
+                    last_signal_ts.pop(m, None)
 
-            # Create state for any new positions
+            # Create state only for brand-new positions
             for pos in positions:
                 mint = pos.get("mint")
-                if not mint or mint in exit_states:
+                if not mint or mint in exit_states or mint in exiting_mints:
                     continue
 
                 entry_ts = int(pos.get("timestamp", time.time()))
-                # crude entry price from position record
                 sol_in = float(pos.get("sol_in", 0))
-                tokens = float(pos.get("tokens_in", 0)) or (pos.get("amount_out", 0) / (10 ** pos.get("decimals", 6)))
+                tokens = float(pos.get("tokens_in", 0)) or (
+                    pos.get("amount_out", 0) / (10 ** pos.get("decimals", 6))
+                )
                 entry_price = (sol_in / tokens) if tokens > 0 else None
 
                 exit_states[mint] = ExitMetricState(mint, entry_ts, entry_price)
@@ -267,7 +272,12 @@ def run_exit_watchdog():
                     continue
 
                 mint = tick.get("mint")
-                if mint not in exit_states:
+                if mint not in exit_states or mint in exiting_mints:
+                    continue
+
+                # Simple cooldown (8 seconds)
+                now = int(time.time())
+                if now - last_signal_ts.get(mint, 0) < 8:
                     continue
 
                 state = exit_states[mint]
@@ -275,7 +285,11 @@ def run_exit_watchdog():
                 if result is None:
                     continue
 
-                # Decide
+                symbol = next(
+                    (p.get("symbol", "UNKNOWN") for p in positions if p.get("mint") == mint),
+                    "UNKNOWN"
+                )
+
                 if result["should_full_exit"]:
                     reason_parts = []
                     if result["time_stop"]:
@@ -289,15 +303,14 @@ def run_exit_watchdog():
                     if result["from_entry_stop"]:
                         reason_parts.append("from_entry_stop")
 
-                    symbol = next((p.get("symbol", "UNKNOWN") for p in positions if p.get("mint") == mint), "UNKNOWN")
                     push_sell_signal(mint, symbol, "FULL_EXIT", "+".join(reason_parts))
-
-                    # remove so we don’t keep signalling
+                    exiting_mints.add(mint)               # ← prevent further signals
+                    last_signal_ts[mint] = now
                     del exit_states[mint]
 
                 elif result["should_partial"]:
-                    symbol = next((p.get("symbol", "UNKNOWN") for p in positions if p.get("mint") == mint), "UNKNOWN")
                     push_sell_signal(mint, symbol, "PARTIAL_EXIT", "profit_take_momentum_fade")
+                    last_signal_ts[mint] = now
 
             time.sleep(0.15)
 
