@@ -7,7 +7,7 @@ from typing import List, Dict, Any, Optional
 from collections import defaultdict
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from bot_x_diff_metric_engine import DiffMetricState
+from bot_x-diff-metric_engine import DiffMetricState
 
 class ReplayEngine:
     """
