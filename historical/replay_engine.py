@@ -1,13 +1,13 @@
 # historical/replay_engine.py
 
+import sys
+import os
 import time
 from typing import List, Dict, Any, Optional
 from collections import defaultdict
 
-# Import your live DiffMetricState
-# Adjust the import path to wherever your Bot X file lives
-from opt/bots/bot_x_diff_metric_engine import DiffMetricState   # ← change this if needed
-
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from bot_x_diff_metric_engine import DiffMetricState
 
 class ReplayEngine:
     """
