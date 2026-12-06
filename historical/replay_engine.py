@@ -8,6 +8,7 @@ from collections import defaultdict
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from bot_x_diff_metric_engine import DiffMetricState
+from signal_scorer import SignalScorer, print_score
 
 class ReplayEngine:
     """
@@ -130,3 +131,9 @@ if __name__ == "__main__":
         print("\nFirst few signals:")
         for s in signals[:5]:
             print(f"  ts={s['ts']}  price={s['price']:.8f}  short={s['short_signal']}  medium={s['medium_signal']}")
+
+    scorer = SignalScorer(look_forward_seconds=300)   # 5-minute window
+
+    for sig in signals:
+        score = scorer.score_signal(sig, candles)
+        print_score(score)
