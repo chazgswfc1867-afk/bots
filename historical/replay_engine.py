@@ -132,7 +132,13 @@ if __name__ == "__main__":
         for s in signals[:5]:
             print(f"  ts={s['ts']}  price={s['price']:.8f}  short={s['short_signal']}  medium={s['medium_signal']}")
 
-    scorer = SignalScorer(look_forward_seconds=300)   # 5-minute window
+    scorer = SignalScorer(
+        look_forward_seconds=300,
+        look_back_seconds=600,
+        entry_sol=0.01,
+        buy_slippage=0.02,
+        sell_slippage=0.03,
+    )
 
     for sig in signals:
         score = scorer.score_signal(sig, candles)
