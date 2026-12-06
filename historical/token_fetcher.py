@@ -259,7 +259,7 @@ class TickReconstructor:
 # ----------------------------------------------------------------------
 if __name__ == "__main__":
     # Example: last 2 hours of a token (replace with a real mint)
-    MINT = "4p8HC2BvjEzdo1BpBL35Vn1CA9jpuf9nQq1BVFc2pump"  # replace
+    MINT = "2V1VcRwbu9qpdfApnZ8iMwX8dTjZJK8eRy55jR5Upump"  # replace
     now = int(time.time())
     two_hours_ago = now - 2 * 3600
 
