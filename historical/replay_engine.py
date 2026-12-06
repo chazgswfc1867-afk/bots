@@ -104,7 +104,7 @@ if __name__ == "__main__":
     from token_fetcher import TokenFetcher, TickReconstructor
     import time
 
-    MINT = "4p8HC2BvjEzdo1BpBL35Vn1CA9jpuf9nQq1BVFc2pump"  # the one you just tested
+    MINT = "2V1VcRwbu9qpdfApnZ8iMwX8dTjZJK8eRy55jR5Upump"  # the one you just tested
 
     now = int(time.time())
     # Use a wider window if needed – adjust to the actual pump period
