@@ -1,4 +1,4 @@
-# bots/bot_x_diff_metric_engine.py
+# bots/bot_x-diff-metric_engine.py
 
 import os
 import json
@@ -134,14 +134,14 @@ class DiffMetricState:
         # =================================================
 
 
-
-        # Short-window path (original, slightly softened)
+        # Short-window path (slightly more confirmation required)
         short_signal = (
-            (diff2s >= 5 and sum2s >= 7) or
-            (diff3s >= 7 and sum3s >= 9) or
+            (diff2s >= 6 and sum2s >= 8) or            # was 5 / 7
+            (diff3s >= 8 and sum3s >= 10) or           # was 7 / 9
             (diff5s >= 9 and sum3s >= 11) or
-            (sum2s >= 12 and diff2s > 2)
+            (sum2s >= 14 and diff2s > 2)               # was 12
         )
+
 
         # Medium-window path (new – catches the 1-minute scale moves)
         medium_signal = (
@@ -162,14 +162,16 @@ class DiffMetricState:
             if wallets_buy < 2 and buy_wallet_ratio < 0.5:
                 unique_buyers_ok = False
 
-        # 3. Price-from-low (keep – your best anti-top filter)
+
+        # 3. Price-from-low – tighter anti-extension filter
         price_ok = True
         if len(self.recent_prices) >= 4:
             prices = [p for _, p in self.recent_prices]
             low = min(prices)
             current = prices[-1]
-            if low > 0 and (current - low) / low > 0.25:
+            if low > 0 and (current - low) / low > 0.15:   # was 0.25
                 price_ok = False
+
 
         # 4. Rising – stricter after large recent dumps
         rising_ok = True
@@ -179,22 +181,24 @@ class DiffMetricState:
             earlier = prices[-6:-3]
 
             # Normal case: newest should not be clearly lower
-            if recent[-1] < recent[0] * 0.98:
+            if recent[-1] < recent[0] * 0.97:          # was 0.98
                 rising_ok = False
 
             # Extra protection: if we just had a big dump, demand clearer recovery
             max_earlier = max(earlier)
             min_recent = min(recent)
-            if max_earlier > 0 and (max_earlier - min_recent) / max_earlier > 0.40:
-                # We just saw >40 % drop – require the latest price to be meaningfully above the low
-                if recent[-1] < min_recent * 1.08:
+            if max_earlier > 0 and (max_earlier - min_recent) / max_earlier > 0.35:  # was 0.40
+                # We just saw >35 % drop – require the latest price to be meaningfully above the low
+                if recent[-1] < min_recent * 1.12:     # was 1.08
                     rising_ok = False
+
 
         # 5. Density – require real activity
         density_ok = True
         buys_last_5s = sum(1 for t in self.recent_buy_ts if t >= ts - 5)
-        if buys_last_5s < 2:
+        if buys_last_5s < 3:                           # was < 2
             density_ok = False
+
 
         # 6. Cooldown
         cooldown_ok = (ts - self.last_signal_ts) > 12
