@@ -169,7 +169,7 @@ class DiffMetricState:
             prices = [p for _, p in self.recent_prices]
             low = min(prices)
             current = prices[-1]
-            if low > 0 and (current - low) / low > 0.15:   # was 0.25
+            if low > 0 and (current - low) / low > 0.22:   # relaxed for testing
                 price_ok = False
 
 
@@ -196,7 +196,7 @@ class DiffMetricState:
         # 5. Density – require real activity
         density_ok = True
         buys_last_5s = sum(1 for t in self.recent_buy_ts if t >= ts - 5)
-        if buys_last_5s < 3:                           # was < 2
+        if buys_last_5s < 2:                           # relaxed for testing
             density_ok = False
 
 
