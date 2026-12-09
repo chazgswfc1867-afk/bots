@@ -134,14 +134,13 @@ class DiffMetricState:
         # =================================================
 
 
-        # Short-window path (slightly more confirmation required)
+        # Short-window path (temporarily loosened for testing)
         short_signal = (
-            (diff2s >= 6 and sum2s >= 8) or            # was 5 / 7
-            (diff3s >= 8 and sum3s >= 10) or           # was 7 / 9
-            (diff5s >= 9 and sum3s >= 11) or
-            (sum2s >= 14 and diff2s > 2)               # was 12
+            (diff2s >= 3 and sum2s >= 4) or
+            (diff3s >= 4 and sum3s >= 5) or
+            (diff5s >= 5 and sum3s >= 6) or
+            (sum2s >= 8 and diff2s > 1)
         )
-
 
         # Medium-window path (new – catches the 1-minute scale moves)
         medium_signal = (
