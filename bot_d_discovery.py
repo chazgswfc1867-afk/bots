@@ -20,6 +20,7 @@ ACTIVE_TOKENS = "ACTIVE_TOKENS"
 STREAM_DISCOVERY = "STREAM_DISCOVERY"
 
 MAX_AGE_SECONDS = 15 * 60  # 15 minutes
+MAX_ACTIVE_TOKENS = 12     # temporary cap – reduce if latency is still high
 
 r = redis.Redis(
     host=YOUR_HOST,
@@ -142,13 +143,16 @@ def run_discovery():
         for t in tokens:
             mint = t["mint"]
 
+            # Skip if we are already at the cap
+            if r.scard(ACTIVE_TOKENS) >= MAX_ACTIVE_TOKENS:
+                continue
+
             if not r.sismember(ACTIVE_TOKENS, mint):
                 add_active_token(mint, t["creator"], t["ts"])
                 print(f"[Bot D] NEW TOKEN → {mint}")
 
         cleanup_old_tokens()
         time.sleep(5)
-
 
 if __name__ == "__main__":
     run_discovery()
