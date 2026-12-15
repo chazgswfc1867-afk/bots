@@ -36,7 +36,7 @@ r = redis.Redis(
 
 def fetch_new_tokens():
     """
-    Fetch tokens 0–2 hours old from Birdeye (reduced to 15 minutes).
+    Fetch tokens 0–15 minutes old from Birdeye and filter for minimum activity.
     """
     now = int(time.time())
     min_recent = now - MAX_AGE_SECONDS
@@ -75,10 +75,23 @@ def fetch_new_tokens():
             if age > MAX_AGE_SECONDS:
                 continue
 
+            # ---------- Activity filters ----------
+            # Using fields present in the Birdeye meme list response
+            trade_30m = t.get("trade_30m_count") or 0
+            volume_30m = t.get("volume_30m_usd") or 0
+            liquidity = t.get("liquidity") or 0
+
+            # Require at least some recent trading activity
+            if trade_30m < 8 and volume_30m < 150:
+                continue
+
+            # Optional: skip tokens with extremely low liquidity
+            if liquidity < 0.5:
+                continue
+
             meme = t.get("meme_info", {}) or {}
             creator = meme.get("creator") or "unknown"
 
-            # True mint timestamp (more accurate than recent_listing_time)
             created_at = meme.get("created_at", {}) or {}
             mint_ts = created_at.get("block_time") or int(listed)
 
@@ -90,9 +103,9 @@ def fetch_new_tokens():
 
         return results
 
-    except Exception:
+    except Exception as e:
+        print(f"[Bot D] fetch error: {e}")
         return []
-
 
 # ---------------------------------------
 # Redis helpers
