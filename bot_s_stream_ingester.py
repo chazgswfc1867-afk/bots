@@ -10,7 +10,6 @@ from dotenv import load_dotenv
 
 ssl_context = ssl.create_default_context(cafile=certifi.where())
 
-
 load_dotenv()
 
 HELIUS_WS_URL = os.getenv(
@@ -25,9 +24,6 @@ YOUR_PASSWORD = os.getenv("YOUR_PASSWORD")
 
 PUMP_AMM_PROGRAM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 
-# ---------------------------------------
-# Redis Cloud connection
-# ---------------------------------------
 r = redis.Redis(
     host=YOUR_HOST,
     port=int(YOUR_PORT),
@@ -37,43 +33,35 @@ r = redis.Redis(
 )
 
 STREAM_TICKS = "STREAM_TICKS"
-ACTIVE_TOKENS = "ACTIVE_TOKENS"  # shared with Bot D
+ACTIVE_TOKENS = "ACTIVE_TOKENS"
+
+# How often to check for changes in ACTIVE_TOKENS (seconds)
+ACTIVE_SET_POLL_INTERVAL = 8
 
 # -----------------------------
 # Helpers
 # -----------------------------
 
 def push_tick(msg: dict):
-    """
-    Push a normalized swap tick into Redis.
-    """
     r.rpush(STREAM_TICKS, json.dumps(msg))
 
 
 def normalize_pumpfun_swap(event: dict) -> dict | None:
     """
     Normalize pump.fun swap from Enhanced WS.
-    Filters out:
-      - non-pump AMM txs
-      - mints not in ACTIVE_TOKENS
-      - micro-transactions below 0.1 SOL
     """
-
     tx = event.get("transaction", {})
     meta = tx.get("meta", {})
     message = tx.get("transaction", {})
 
-    # 1. Check pump.fun AMM program
     account_keys = message.get("message", {}).get("accountKeys", [])
     if not any(k.get("pubkey") == PUMP_AMM_PROGRAM for k in account_keys):
         return None
 
-    # 2. Extract signature, slot, timestamp
     signature = event.get("signature")
     slot = event.get("slot")
     ts = event.get("blockTime") or int(datetime.now().timestamp())
 
-    # 3. Extract token deltas
     pre = meta.get("preTokenBalances", [])
     post = meta.get("postTokenBalances", [])
 
@@ -83,7 +71,7 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
 
     for p, q in zip(pre, post):
         m = p.get("mint")
-        if m and m.endswith("pump"):  # pump.fun only
+        if m and m.endswith("pump"):
             mint = m
             pre_amt = float(p["uiTokenAmount"]["uiAmount"] or 0)
             post_amt = float(q["uiTokenAmount"]["uiAmount"] or 0)
@@ -91,27 +79,23 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
             wallet = p.get("owner")
             break
 
-    # If no pump.fun mint or no token movement, skip
     if not mint or token_amount == 0:
         return None
 
-    # 3b. FILTER: only track mints that Bot D has marked as active
+    # Safety filter (should rarely trigger once we subscribe per mint)
     if not r.sismember(ACTIVE_TOKENS, mint):
         return None
 
-    # 4. Extract SOL delta
     pre_sol = meta.get("preBalances", [])
     post_sol = meta.get("postBalances", [])
 
     sol_amount = None
     if len(pre_sol) > 0 and len(post_sol) > 0:
-        sol_amount = (post_sol[0] - pre_sol[0]) / 1e9  # lamports → SOL
+        sol_amount = (post_sol[0] - pre_sol[0]) / 1e9
 
-    # If we can't compute SOL delta, skip
     if sol_amount is None:
         return None
 
-    # 5. Detect LP add/remove events (huge SOL movements)
     if abs(sol_amount) > 50:
         return {
             "type": "lp_event",
@@ -125,32 +109,23 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
             "direction": "add" if sol_amount > 0 else "remove"
         }
 
-    # 6. FILTER: ignore micro-transactions below 0.1 SOL
     if abs(sol_amount) < 0.1:
         return None
 
-    # 7. Compute price
     price = None
     if token_amount != 0:
         price = abs(sol_amount) / abs(token_amount)
 
-    # 8. Identify the trader (signer)
     trader = None
     for ak in account_keys:
         if ak.get("signer"):
             trader = ak.get("pubkey")
             break
 
-    # If no signer found, skip (should be rare)
     if not trader:
         return None
 
-    # 9. Correct buy/sell classification:
-    # Trader losing SOL = buy
-    # Trader gaining SOL = sell
     side = "buy" if sol_amount < 0 else "sell"
-
-    # 10. Use trader as the wallet, not the pool
     wallet = trader
 
     return {
@@ -167,22 +142,31 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
     }
 
 
-# -----------------------------
-# WebSocket subscription payloads
-# -----------------------------
+def get_active_mints() -> list[str]:
+    try:
+        return list(r.smembers(ACTIVE_TOKENS))
+    except Exception:
+        return []
 
-def build_pumpfun_swaps_subscription():
+
+def build_subscription(mints: list[str], sub_id: int = 1) -> dict:
+    """
+    Build a transactionSubscribe that includes the active mints.
+    We also include the program so we still catch relevant swaps.
+    """
+    accounts = list(mints)
+    if PUMP_AMM_PROGRAM not in accounts:
+        accounts.append(PUMP_AMM_PROGRAM)
+
     return {
         "jsonrpc": "2.0",
-        "id": 1,
+        "id": sub_id,
         "method": "transactionSubscribe",
         "params": [
             {
                 "vote": False,
                 "failed": False,
-                "accountInclude": [
-                    PUMP_AMM_PROGRAM  # pump.fun AMM
-                ]
+                "accountInclude": accounts
             },
             {
                 "commitment": "processed",
@@ -200,10 +184,10 @@ def build_pumpfun_swaps_subscription():
 # -----------------------------
 
 async def run_stream_ingester():
-    print("[Bot S] Stream ingester starting...")
+    print("[Bot S] Stream ingester starting (per-mint subscriptions)...")
     print(f"[Bot S] Connecting to Helius WS: {HELIUS_WS_URL}")
 
-    delay = 5  # start backoff at 5s
+    delay = 5
 
     while True:
         try:
@@ -211,67 +195,112 @@ async def run_stream_ingester():
                 HELIUS_WS_URL,
                 ping_interval=20,
                 ping_timeout=40,
-                max_size=2**25,   # allow large bursts
+                max_size=2**25,
                 ssl=ssl_context
             ) as ws:
-                # connection succeeded → reset backoff
                 delay = 5
+                current_mints = set()
+                subscription_id = None
+                next_sub_id = 1
 
-                sub_msg = build_pumpfun_swaps_subscription()
-                await ws.send(json.dumps(sub_msg))
-                print("[Bot S] Sent pump.fun SWAP subscription")
+                async def refresh_subscription():
+                    nonlocal current_mints, subscription_id, next_sub_id
 
-                async for raw in ws:
-                    try:
-                        msg = json.loads(raw)
-                    except Exception as e:
-                        print("[Bot S] JSON decode error:", e, "raw:", raw)
-                        continue
+                    new_mints = set(get_active_mints())
+                    if new_mints == current_mints:
+                        return
 
-                    if isinstance(msg, str):
-                        continue
+                    print(f"[Bot S] Active set changed: {len(new_mints)} mints")
 
-                    if isinstance(msg, dict) and "error" in msg:
-                        print("[Bot S] Subscription error:", msg["error"])
-                        continue
+                    # Unsubscribe previous if we have one
+                    if subscription_id is not None:
+                        unsub = {
+                            "jsonrpc": "2.0",
+                            "id": next_sub_id,
+                            "method": "transactionUnsubscribe",
+                            "params": [subscription_id]
+                        }
+                        await ws.send(json.dumps(unsub))
+                        next_sub_id += 1
+                        print(f"[Bot S] Unsubscribed from previous set")
 
-                    if not isinstance(msg, dict):
-                        continue
+                    # Subscribe to new set
+                    sub_msg = build_subscription(list(new_mints), next_sub_id)
+                    await ws.send(json.dumps(sub_msg))
+                    print(f"[Bot S] Subscribed to {len(new_mints)} mints (id request {next_sub_id})")
+                    next_sub_id += 1
 
-                    if msg.get("method") != "transactionNotification":
-                        continue
+                    current_mints = new_mints
 
-                    params = msg.get("params", {})
-                    if not isinstance(params, dict):
-                        continue
+                # Initial subscription
+                await refresh_subscription()
 
-                    result = params.get("result")
-                    if not result:
-                        continue
+                # Background task to poll for set changes
+                async def poll_active_set():
+                    while True:
+                        await asyncio.sleep(ACTIVE_SET_POLL_INTERVAL)
+                        try:
+                            await refresh_subscription()
+                        except Exception as e:
+                            print(f"[Bot S] Refresh error: {e}")
 
-                    txs = result if isinstance(result, list) else [result]
+                poll_task = asyncio.create_task(poll_active_set())
 
-                    for tx in txs:
-                        if not isinstance(tx, dict):
+                try:
+                    async for raw in ws:
+                        try:
+                            msg = json.loads(raw)
+                        except Exception as e:
+                            print("[Bot S] JSON decode error:", e)
                             continue
-                        tick = normalize_pumpfun_swap(tx)
-                        if tick:
-                            push_tick(tick)
-                            print(
-                                f"[Bot S] tick → mint={tick['mint']} "
-                                f"side={tick['side']} "
-                                f"sol={tick['sol_amount']} "
-                                f"sig={tick['signature']}"
-                            )
+
+                        if isinstance(msg, dict) and "error" in msg:
+                            print("[Bot S] Subscription error:", msg["error"])
+                            continue
+
+                        # Capture subscription id from the result
+                        if isinstance(msg, dict) and "result" in msg and "id" in msg:
+                            # This is the ack for our subscribe request
+                            subscription_id = msg["result"]
+                            print(f"[Bot S] Subscription confirmed, id={subscription_id}")
+                            continue
+
+                        if msg.get("method") != "transactionNotification":
+                            continue
+
+                        params = msg.get("params", {})
+                        if not isinstance(params, dict):
+                            continue
+
+                        result = params.get("result")
+                        if not result:
+                            continue
+
+                        txs = result if isinstance(result, list) else [result]
+
+                        for tx in txs:
+                            if not isinstance(tx, dict):
+                                continue
+                            tick = normalize_pumpfun_swap(tx)
+                            if tick:
+                                push_tick(tick)
+                                print(
+                                    f"[Bot S] tick → mint={tick['mint']} "
+                                    f"side={tick['side']} "
+                                    f"sol={tick['sol_amount']} "
+                                    f"sig={tick['signature']}"
+                                )
+                finally:
+                    poll_task.cancel()
 
         except websockets.exceptions.ConnectionClosedError as e:
             print(f"[Bot S] WebSocket closed: {e}. Reconnecting in {delay}s...")
         except Exception as e:
             print(f"[Bot S] WebSocket error: {e}. Reconnecting in {delay}s...")
 
-        # backoff before next reconnect attempt
         await asyncio.sleep(delay)
         delay = min(delay * 2, 60)
+
 
 if __name__ == "__main__":
     asyncio.run(run_stream_ingester())
