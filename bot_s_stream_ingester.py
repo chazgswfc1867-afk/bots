@@ -34,9 +34,7 @@ r = redis.Redis(
 STREAM_TICKS = "STREAM_TICKS"
 ACTIVE_TOKENS = "ACTIVE_TOKENS"
 
-ACTIVE_SET_POLL_INTERVAL = 8
 STATS_INTERVAL = 30
-GROUP_SIZE = 3          # mints per subscription
 
 def push_tick(msg: dict):
     r.rpush(STREAM_TICKS, json.dumps(msg))
@@ -74,6 +72,7 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
     if not mint or token_amount == 0:
         return None
 
+    # Filter to active tokens only
     if not r.sismember(ACTIVE_TOKENS, mint):
         return None
 
@@ -129,30 +128,16 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
         "signature": signature,
     }
 
-def get_active_mints() -> list[str]:
-    try:
-        return list(r.smembers(ACTIVE_TOKENS))
-    except Exception:
-        return []
-
-def chunk_list(lst, n):
-    for i in range(0, len(lst), n):
-        yield lst[i:i + n]
-
-def build_subscription(mints: list[str], sub_id: int) -> dict:
-    accounts = list(mints)
-    if PUMP_AMM_PROGRAM not in accounts:
-        accounts.append(PUMP_AMM_PROGRAM)
-
+def build_pumpfun_swaps_subscription():
     return {
         "jsonrpc": "2.0",
-        "id": sub_id,
+        "id": 1,
         "method": "transactionSubscribe",
         "params": [
             {
                 "vote": False,
                 "failed": False,
-                "accountInclude": accounts
+                "accountInclude": [PUMP_AMM_PROGRAM]
             },
             {
                 "commitment": "processed",
@@ -165,7 +150,7 @@ def build_subscription(mints: list[str], sub_id: int) -> dict:
     }
 
 async def run_stream_ingester():
-    print("[Bot S] Stream ingester starting (grouped subscriptions + counters)...")
+    print("[Bot S] Stream ingester starting (program-wide subscription + counters)...")
     print(f"[Bot S] Connecting to Helius WS: {HELIUS_WS_URL}")
 
     delay = 5
@@ -180,93 +165,50 @@ async def run_stream_ingester():
                 ssl=ssl_context
             ) as ws:
                 delay = 5
-                current_groups = []          # list of frozensets
-                subscription_ids = {}        # sub_id -> helius subscription id
-                next_sub_id = 1
 
+                # Counters
                 raw_notifications = 0
                 discarded = 0
                 ticks_emitted = 0
 
-                async def refresh_subscriptions():
-                    nonlocal current_groups, subscription_ids, next_sub_id
-
-                    active = get_active_mints()
-                    new_groups = [frozenset(g) for g in chunk_list(active, GROUP_SIZE)]
-
-                    if set(new_groups) == set(current_groups):
-                        return
-
-                    print(f"[Bot S] Active set changed → {len(active)} mints in {len(new_groups)} groups")
-
-                    # Unsubscribe old ones
-                    for old_id, helius_id in list(subscription_ids.items()):
-                        if isinstance(helius_id, int):
-                            unsub = {
-                                "jsonrpc": "2.0",
-                                "id": next_sub_id,
-                                "method": "transactionUnsubscribe",
-                                "params": [helius_id]
-                            }
-                            await ws.send(json.dumps(unsub))
-                            next_sub_id += 1
-                    subscription_ids.clear()
-
-                    # Subscribe new groups
-                    for group in new_groups:
-                        sub_msg = build_subscription(list(group), next_sub_id)
-                        await ws.send(json.dumps(sub_msg))
-                        print(f"[Bot S] Subscribed group of {len(group)} mints (request id {next_sub_id})")
-                        subscription_ids[next_sub_id] = None   # will be filled on ack
-                        next_sub_id += 1
-
-                    current_groups = new_groups
-
-                await refresh_subscriptions()
-
-                async def poll_active_set():
-                    while True:
-                        await asyncio.sleep(ACTIVE_SET_POLL_INTERVAL)
-                        try:
-                            await refresh_subscriptions()
-                        except Exception as e:
-                            print(f"[Bot S] Refresh error: {e}")
+                # Send the single program-wide subscription
+                sub_msg = build_pumpfun_swaps_subscription()
+                await ws.send(json.dumps(sub_msg))
+                print("[Bot S] Sent program-wide pump.fun subscription")
 
                 async def print_stats():
                     nonlocal raw_notifications, discarded, ticks_emitted
                     while True:
                         await asyncio.sleep(STATS_INTERVAL)
-
+                        active_count = r.scard(ACTIVE_TOKENS) if r else 0
                         print(
                             f"[Bot S] STATS (last {STATS_INTERVAL}s) → "
                             f"raw={raw_notifications}  discarded={discarded}  "
-                            f"ticks={ticks_emitted}  groups={len(current_groups)}"
+                            f"ticks={ticks_emitted}  active_mints={active_count}"
                         )
                         raw_notifications = 0
                         discarded = 0
                         ticks_emitted = 0
 
-                poll_task = asyncio.create_task(poll_active_set())
                 stats_task = asyncio.create_task(print_stats())
 
                 try:
                     async for raw in ws:
                         try:
                             msg = json.loads(raw)
-                        except Exception:
+                        except Exception as e:
+                            print("[Bot S] JSON decode error:", e)
                             continue
 
                         if isinstance(msg, dict) and "error" in msg:
                             print("[Bot S] Subscription error:", msg["error"])
                             continue
 
-                        # Capture subscription acknowledgements
+                        # Capture subscription confirmation
                         if isinstance(msg, dict) and "result" in msg and "id" in msg:
-                            req_id = msg["id"]
                             result = msg["result"]
-                            if isinstance(result, int) and req_id in subscription_ids:
-                                subscription_ids[req_id] = result
-                                print(f"[Bot S] Subscription confirmed, request={req_id} helius_id={result}")
+                            if isinstance(result, int):
+                                print(f"[Bot S] Subscription confirmed, id={result}")
                             continue
 
                         if msg.get("method") != "transactionNotification":
@@ -275,7 +217,11 @@ async def run_stream_ingester():
                         raw_notifications += 1
 
                         params = msg.get("params", {})
-                        result = params.get("result") if isinstance(params, dict) else None
+                        if not isinstance(params, dict):
+                            discarded += 1
+                            continue
+
+                        result = params.get("result")
                         if not result:
                             discarded += 1
                             continue
@@ -292,13 +238,13 @@ async def run_stream_ingester():
                                 ticks_emitted += 1
                                 print(
                                     f"[Bot S] tick → mint={tick['mint']} "
-                                    f"side={tick['side']} sol={tick['sol_amount']} "
+                                    f"side={tick['side']} "
+                                    f"sol={tick['sol_amount']} "
                                     f"sig={tick['signature']}"
                                 )
                             else:
                                 discarded += 1
                 finally:
-                    poll_task.cancel()
                     stats_task.cancel()
 
         except websockets.exceptions.ConnectionClosedError as e:
