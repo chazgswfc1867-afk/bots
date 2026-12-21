@@ -16,7 +16,6 @@ HELIUS_WS_URL = os.getenv(
     "HELIUS_WS_URL",
     f"wss://mainnet.helius-rpc.com/?api-key={os.getenv('HELIUS_API_KEY')}"
 )
-HELIUS_API_KEY = os.getenv("HELIUS_API_KEY")
 
 YOUR_HOST = os.getenv("YOUR_HOST")
 YOUR_PORT = int(os.getenv("YOUR_PORT", "6379"))
@@ -36,21 +35,13 @@ STREAM_TICKS = "STREAM_TICKS"
 ACTIVE_TOKENS = "ACTIVE_TOKENS"
 
 ACTIVE_SET_POLL_INTERVAL = 8
-STATS_INTERVAL = 30   # print counters every 30 seconds
-
-# -----------------------------
-# Helpers
-# -----------------------------
+STATS_INTERVAL = 30
+GROUP_SIZE = 3          # mints per subscription
 
 def push_tick(msg: dict):
     r.rpush(STREAM_TICKS, json.dumps(msg))
 
-
 def normalize_pumpfun_swap(event: dict) -> dict | None:
-    """
-    Normalize pump.fun swap from Enhanced WS.
-    Returns the tick dict, or None if discarded.
-    """
     tx = event.get("transaction", {})
     meta = tx.get("meta", {})
     message = tx.get("transaction", {})
@@ -83,7 +74,6 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
     if not mint or token_amount == 0:
         return None
 
-    # Safety filter
     if not r.sismember(ACTIVE_TOKENS, mint):
         return None
 
@@ -113,9 +103,7 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
     if abs(sol_amount) < 0.1:
         return None
 
-    price = None
-    if token_amount != 0:
-        price = abs(sol_amount) / abs(token_amount)
+    price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else None
 
     trader = None
     for ak in account_keys:
@@ -127,7 +115,6 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
         return None
 
     side = "buy" if sol_amount < 0 else "sell"
-    wallet = trader
 
     return {
         "type": "swap_tick",
@@ -136,12 +123,11 @@ def normalize_pumpfun_swap(event: dict) -> dict | None:
         "token_amount": token_amount,
         "sol_amount": sol_amount,
         "side": side,
-        "wallet": wallet,
+        "wallet": trader,
         "slot": slot,
         "ts": ts,
         "signature": signature,
     }
-
 
 def get_active_mints() -> list[str]:
     try:
@@ -149,8 +135,11 @@ def get_active_mints() -> list[str]:
     except Exception:
         return []
 
+def chunk_list(lst, n):
+    for i in range(0, len(lst), n):
+        yield lst[i:i + n]
 
-def build_subscription(mints: list[str], sub_id: int = 1) -> dict:
+def build_subscription(mints: list[str], sub_id: int) -> dict:
     accounts = list(mints)
     if PUMP_AMM_PROGRAM not in accounts:
         accounts.append(PUMP_AMM_PROGRAM)
@@ -175,13 +164,8 @@ def build_subscription(mints: list[str], sub_id: int = 1) -> dict:
         ]
     }
 
-
-# -----------------------------
-# Main WS loop
-# -----------------------------
-
 async def run_stream_ingester():
-    print("[Bot S] Stream ingester starting (per-mint subscriptions + counters)...")
+    print("[Bot S] Stream ingester starting (grouped subscriptions + counters)...")
     print(f"[Bot S] Connecting to Helius WS: {HELIUS_WS_URL}")
 
     delay = 5
@@ -196,70 +180,71 @@ async def run_stream_ingester():
                 ssl=ssl_context
             ) as ws:
                 delay = 5
-                current_mints = set()
-                subscription_id = None
+                current_groups = []          # list of frozensets
+                subscription_ids = {}        # sub_id -> helius subscription id
                 next_sub_id = 1
 
-                # Counters
                 raw_notifications = 0
                 discarded = 0
                 ticks_emitted = 0
-                last_stats = asyncio.get_event_loop().time()
 
-                async def refresh_subscription():
-                    nonlocal current_mints, subscription_id, next_sub_id
+                async def refresh_subscriptions():
+                    nonlocal current_groups, subscription_ids, next_sub_id
 
-                    new_mints = set(get_active_mints())
-                    if new_mints == current_mints:
+                    active = get_active_mints()
+                    new_groups = [frozenset(g) for g in chunk_list(active, GROUP_SIZE)]
+
+                    if set(new_groups) == set(current_groups):
                         return
 
-                    print(f"[Bot S] Active set changed: {len(new_mints)} mints")
+                    print(f"[Bot S] Active set changed → {len(active)} mints in {len(new_groups)} groups")
 
-                    if subscription_id is not None and isinstance(subscription_id, int):
-                        unsub = {
-                            "jsonrpc": "2.0",
-                            "id": next_sub_id,
-                            "method": "transactionUnsubscribe",
-                            "params": [subscription_id]
-                        }
-                        await ws.send(json.dumps(unsub))
+                    # Unsubscribe old ones
+                    for old_id, helius_id in list(subscription_ids.items()):
+                        if isinstance(helius_id, int):
+                            unsub = {
+                                "jsonrpc": "2.0",
+                                "id": next_sub_id,
+                                "method": "transactionUnsubscribe",
+                                "params": [helius_id]
+                            }
+                            await ws.send(json.dumps(unsub))
+                            next_sub_id += 1
+                    subscription_ids.clear()
+
+                    # Subscribe new groups
+                    for group in new_groups:
+                        sub_msg = build_subscription(list(group), next_sub_id)
+                        await ws.send(json.dumps(sub_msg))
+                        print(f"[Bot S] Subscribed group of {len(group)} mints (request id {next_sub_id})")
+                        subscription_ids[next_sub_id] = None   # will be filled on ack
                         next_sub_id += 1
-                        print(f"[Bot S] Unsubscribed from previous set")
 
-                    sub_msg = build_subscription(list(new_mints), next_sub_id)
-                    await ws.send(json.dumps(sub_msg))
-                    print(f"[Bot S] Subscribed to {len(new_mints)} mints (id request {next_sub_id})")
-                    next_sub_id += 1
+                    current_groups = new_groups
 
-                    current_mints = new_mints
-
-                await refresh_subscription()
+                await refresh_subscriptions()
 
                 async def poll_active_set():
                     while True:
                         await asyncio.sleep(ACTIVE_SET_POLL_INTERVAL)
                         try:
-                            await refresh_subscription()
+                            await refresh_subscriptions()
                         except Exception as e:
                             print(f"[Bot S] Refresh error: {e}")
 
                 async def print_stats():
-                    nonlocal raw_notifications, discarded, ticks_emitted, last_stats
+                    nonlocal raw_notifications, discarded, ticks_emitted
                     while True:
                         await asyncio.sleep(STATS_INTERVAL)
-                        now = asyncio.get_event_loop().time()
+
                         print(
                             f"[Bot S] STATS (last {STATS_INTERVAL}s) → "
-                            f"raw={raw_notifications}  "
-                            f"discarded={discarded}  "
-                            f"ticks={ticks_emitted}  "
-                            f"active_mints={len(current_mints)}"
+                            f"raw={raw_notifications}  discarded={discarded}  "
+                            f"ticks={ticks_emitted}  groups={len(current_groups)}"
                         )
-                        # reset counters
                         raw_notifications = 0
                         discarded = 0
                         ticks_emitted = 0
-                        last_stats = now
 
                 poll_task = asyncio.create_task(poll_active_set())
                 stats_task = asyncio.create_task(print_stats())
@@ -268,20 +253,20 @@ async def run_stream_ingester():
                     async for raw in ws:
                         try:
                             msg = json.loads(raw)
-                        except Exception as e:
-                            print("[Bot S] JSON decode error:", e)
+                        except Exception:
                             continue
 
                         if isinstance(msg, dict) and "error" in msg:
                             print("[Bot S] Subscription error:", msg["error"])
                             continue
 
-                        # Capture only real subscription IDs (integers)
+                        # Capture subscription acknowledgements
                         if isinstance(msg, dict) and "result" in msg and "id" in msg:
+                            req_id = msg["id"]
                             result = msg["result"]
-                            if isinstance(result, int):
-                                subscription_id = result
-                                print(f"[Bot S] Subscription confirmed, id={subscription_id}")
+                            if isinstance(result, int) and req_id in subscription_ids:
+                                subscription_ids[req_id] = result
+                                print(f"[Bot S] Subscription confirmed, request={req_id} helius_id={result}")
                             continue
 
                         if msg.get("method") != "transactionNotification":
@@ -290,11 +275,7 @@ async def run_stream_ingester():
                         raw_notifications += 1
 
                         params = msg.get("params", {})
-                        if not isinstance(params, dict):
-                            discarded += 1
-                            continue
-
-                        result = params.get("result")
+                        result = params.get("result") if isinstance(params, dict) else None
                         if not result:
                             discarded += 1
                             continue
@@ -311,8 +292,7 @@ async def run_stream_ingester():
                                 ticks_emitted += 1
                                 print(
                                     f"[Bot S] tick → mint={tick['mint']} "
-                                    f"side={tick['side']} "
-                                    f"sol={tick['sol_amount']} "
+                                    f"side={tick['side']} sol={tick['sol_amount']} "
                                     f"sig={tick['signature']}"
                                 )
                             else:
@@ -328,7 +308,6 @@ async def run_stream_ingester():
 
         await asyncio.sleep(delay)
         delay = min(delay * 2, 60)
-
 
 if __name__ == "__main__":
     asyncio.run(run_stream_ingester())
