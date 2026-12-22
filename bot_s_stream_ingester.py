@@ -36,30 +36,13 @@ STREAM_TICKS = "STREAM_TICKS"
 ACTIVE_TOKENS = "ACTIVE_TOKENS"
 
 STATS_INTERVAL = 30
+MIN_SOL_THRESHOLD = 0.05   # lowered from 0.1
 
 def push_tick(msg: dict):
     r.rpush(STREAM_TICKS, json.dumps(msg))
 
-def get_all_program_ids(tx: dict, meta: dict) -> set[str]:
-    """Collect program IDs from accountKeys + loadedAddresses (for v0 txs)."""
-    program_ids = set()
-    message = tx.get("transaction", {}).get("message", {})
-    account_keys = message.get("accountKeys", [])
-    for k in account_keys:
-        if isinstance(k, dict) and k.get("pubkey"):
-            program_ids.add(k["pubkey"])
-        elif isinstance(k, str):
-            program_ids.add(k)
-
-    loaded = meta.get("loadedAddresses", {})
-    for key in ("writable", "readonly"):
-        for addr in loaded.get(key, []):
-            if isinstance(addr, str):
-                program_ids.add(addr)
-    return program_ids
-
 def find_token_deltas(pre: list, post: list) -> list[dict]:
-    """Match balances by (accountIndex, mint) instead of zip."""
+    """Match balances by (accountIndex, mint)."""
     pre_map = {}
     for b in pre:
         key = (b.get("accountIndex"), b.get("mint"))
@@ -82,7 +65,6 @@ def find_token_deltas(pre: list, post: list) -> list[dict]:
                 "accountIndex": b.get("accountIndex"),
             })
 
-    # Also check pre-only entries (accounts that disappeared)
     for key, pre_b in pre_map.items():
         if key not in seen:
             pre_amt = float(pre_b["uiTokenAmount"]["uiAmount"] or 0)
@@ -99,10 +81,6 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     tx = event.get("transaction", {})
     meta = tx.get("meta", {})
 
-    program_ids = get_all_program_ids(tx, meta)
-    if PUMP_AMM_PROGRAM not in program_ids and PUMP_BONDING_CURVE_PROGRAM not in program_ids:
-        return None, "not_pump_program"
-
     signature = event.get("signature")
     slot = event.get("slot")
     ts = event.get("blockTime") or int(datetime.now().timestamp())
@@ -114,17 +92,22 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     if not deltas:
         return None, "no_pump_mint"
 
-    # Take the first significant pump mint delta
-    delta_info = deltas[0]
+    # Find the first delta whose mint is in ACTIVE_TOKENS
+    delta_info = None
+    for d in deltas:
+        if r.sismember(ACTIVE_TOKENS, d["mint"]):
+            delta_info = d
+            break
+
+    if not delta_info:
+        return None, "not_active_mint"
+
     mint = delta_info["mint"]
     token_amount = delta_info["delta"]
     wallet = delta_info["owner"]
 
     if token_amount == 0:
         return None, "zero_token_delta"
-
-    if not r.sismember(ACTIVE_TOKENS, mint):
-        return None, "not_active_mint"
 
     pre_sol = meta.get("preBalances", [])
     post_sol = meta.get("postBalances", [])
@@ -148,7 +131,7 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
             "direction": "add" if sol_amount > 0 else "remove"
         }, None
 
-    if abs(sol_amount) < 0.1:
+    if abs(sol_amount) < MIN_SOL_THRESHOLD:
         return None, "sol_too_small"
 
     price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else None
@@ -202,7 +185,7 @@ def build_pumpfun_swaps_subscription():
     }
 
 async def run_stream_ingester():
-    print("[Bot S] Stream ingester starting (improved program detection + balance matching)...")
+    print("[Bot S] Stream ingester starting (no program check + multi-delta + 0.05 SOL)...")
     print(f"[Bot S] Connecting to Helius WS: {HELIUS_WS_URL}")
 
     delay = 5
