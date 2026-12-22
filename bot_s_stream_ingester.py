@@ -21,7 +21,6 @@ YOUR_HOST = os.getenv("YOUR_HOST")
 YOUR_PORT = int(os.getenv("YOUR_PORT", "6379"))
 YOUR_PASSWORD = os.getenv("YOUR_PASSWORD")
 
-# Pump.fun programs
 PUMP_AMM_PROGRAM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 PUMP_BONDING_CURVE_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 
@@ -41,18 +40,66 @@ STATS_INTERVAL = 30
 def push_tick(msg: dict):
     r.rpush(STREAM_TICKS, json.dumps(msg))
 
+def get_all_program_ids(tx: dict, meta: dict) -> set[str]:
+    """Collect program IDs from accountKeys + loadedAddresses (for v0 txs)."""
+    program_ids = set()
+    message = tx.get("transaction", {}).get("message", {})
+    account_keys = message.get("accountKeys", [])
+    for k in account_keys:
+        if isinstance(k, dict) and k.get("pubkey"):
+            program_ids.add(k["pubkey"])
+        elif isinstance(k, str):
+            program_ids.add(k)
+
+    loaded = meta.get("loadedAddresses", {})
+    for key in ("writable", "readonly"):
+        for addr in loaded.get(key, []):
+            if isinstance(addr, str):
+                program_ids.add(addr)
+    return program_ids
+
+def find_token_deltas(pre: list, post: list) -> list[dict]:
+    """Match balances by (accountIndex, mint) instead of zip."""
+    pre_map = {}
+    for b in pre:
+        key = (b.get("accountIndex"), b.get("mint"))
+        pre_map[key] = b
+
+    deltas = []
+    seen = set()
+    for b in post:
+        key = (b.get("accountIndex"), b.get("mint"))
+        seen.add(key)
+        pre_b = pre_map.get(key)
+        pre_amt = float(pre_b["uiTokenAmount"]["uiAmount"] or 0) if pre_b else 0.0
+        post_amt = float(b["uiTokenAmount"]["uiAmount"] or 0)
+        delta = post_amt - pre_amt
+        if delta != 0 and b.get("mint", "").endswith("pump"):
+            deltas.append({
+                "mint": b.get("mint"),
+                "delta": delta,
+                "owner": b.get("owner"),
+                "accountIndex": b.get("accountIndex"),
+            })
+
+    # Also check pre-only entries (accounts that disappeared)
+    for key, pre_b in pre_map.items():
+        if key not in seen:
+            pre_amt = float(pre_b["uiTokenAmount"]["uiAmount"] or 0)
+            if pre_amt != 0 and pre_b.get("mint", "").endswith("pump"):
+                deltas.append({
+                    "mint": pre_b.get("mint"),
+                    "delta": -pre_amt,
+                    "owner": pre_b.get("owner"),
+                    "accountIndex": pre_b.get("accountIndex"),
+                })
+    return deltas
+
 def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
-    """
-    Returns (tick_or_none, discard_reason)
-    discard_reason is None if a tick is produced.
-    """
     tx = event.get("transaction", {})
     meta = tx.get("meta", {})
-    message = tx.get("transaction", {})
 
-    account_keys = message.get("message", {}).get("accountKeys", [])
-    program_ids = {k.get("pubkey") for k in account_keys if isinstance(k, dict)}
-
+    program_ids = get_all_program_ids(tx, meta)
     if PUMP_AMM_PROGRAM not in program_ids and PUMP_BONDING_CURVE_PROGRAM not in program_ids:
         return None, "not_pump_program"
 
@@ -62,33 +109,25 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
 
     pre = meta.get("preTokenBalances", [])
     post = meta.get("postTokenBalances", [])
+    deltas = find_token_deltas(pre, post)
 
-    mint = None
-    token_amount = None
-    wallet = None
-
-    for p, q in zip(pre, post):
-        m = p.get("mint")
-        if m and m.endswith("pump"):
-            mint = m
-            pre_amt = float(p["uiTokenAmount"]["uiAmount"] or 0)
-            post_amt = float(q["uiTokenAmount"]["uiAmount"] or 0)
-            token_amount = post_amt - pre_amt
-            wallet = p.get("owner")
-            break
-
-    if not mint:
+    if not deltas:
         return None, "no_pump_mint"
+
+    # Take the first significant pump mint delta
+    delta_info = deltas[0]
+    mint = delta_info["mint"]
+    token_amount = delta_info["delta"]
+    wallet = delta_info["owner"]
+
     if token_amount == 0:
         return None, "zero_token_delta"
 
-    # Filter to active tokens only
     if not r.sismember(ACTIVE_TOKENS, mint):
         return None, "not_active_mint"
 
     pre_sol = meta.get("preBalances", [])
     post_sol = meta.get("postBalances", [])
-
     sol_amount = None
     if len(pre_sol) > 0 and len(post_sol) > 0:
         sol_amount = (post_sol[0] - pre_sol[0]) / 1e9
@@ -114,12 +153,14 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
 
     price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else None
 
+    # Find signer
+    message = tx.get("transaction", {}).get("message", {})
+    account_keys = message.get("accountKeys", [])
     trader = None
     for ak in account_keys:
-        if ak.get("signer"):
+        if isinstance(ak, dict) and ak.get("signer"):
             trader = ak.get("pubkey")
             break
-
     if not trader:
         return None, "no_signer"
 
@@ -161,7 +202,7 @@ def build_pumpfun_swaps_subscription():
     }
 
 async def run_stream_ingester():
-    print("[Bot S] Stream ingester starting (AMM + bonding curve + discard counters)...")
+    print("[Bot S] Stream ingester starting (improved program detection + balance matching)...")
     print(f"[Bot S] Connecting to Helius WS: {HELIUS_WS_URL}")
 
     delay = 5
@@ -177,12 +218,10 @@ async def run_stream_ingester():
             ) as ws:
                 delay = 5
 
-                # Counters
                 raw_notifications = 0
                 ticks_emitted = 0
                 discard_reasons = {}
 
-                # Send the subscription (AMM + bonding curve)
                 sub_msg = build_pumpfun_swaps_subscription()
                 await ws.send(json.dumps(sub_msg))
                 print("[Bot S] Sent subscription for AMM + bonding curve programs")
@@ -216,7 +255,6 @@ async def run_stream_ingester():
                             print("[Bot S] Subscription error:", msg["error"])
                             continue
 
-                        # Capture subscription confirmation
                         if isinstance(msg, dict) and "result" in msg and "id" in msg:
                             result = msg["result"]
                             if isinstance(result, int):
