@@ -60,6 +60,7 @@ def is_duplicate(sig: str) -> bool:
     return False
 
 def find_token_deltas(pre: list, post: list) -> list[dict]:
+    """Match balances by (accountIndex, mint). No longer requires mint to end with 'pump'."""
     pre_map = {}
     for b in pre:
         key = (b.get("accountIndex"), b.get("mint"))
@@ -74,7 +75,7 @@ def find_token_deltas(pre: list, post: list) -> list[dict]:
         pre_amt = float(pre_b["uiTokenAmount"]["uiAmount"] or 0) if pre_b else 0.0
         post_amt = float(b["uiTokenAmount"]["uiAmount"] or 0)
         delta = post_amt - pre_amt
-        if delta != 0 and b.get("mint", "").endswith("pump"):
+        if delta != 0 and b.get("mint"):
             deltas.append({
                 "mint": b.get("mint"),
                 "delta": delta,
@@ -85,7 +86,7 @@ def find_token_deltas(pre: list, post: list) -> list[dict]:
     for key, pre_b in pre_map.items():
         if key not in seen:
             pre_amt = float(pre_b["uiTokenAmount"]["uiAmount"] or 0)
-            if pre_amt != 0 and pre_b.get("mint", "").endswith("pump"):
+            if pre_amt != 0 and pre_b.get("mint"):
                 deltas.append({
                     "mint": pre_b.get("mint"),
                     "delta": -pre_amt,
@@ -214,7 +215,7 @@ def build_pumpfun_swaps_subscription():
     }
 
 async def run_stream_ingester():
-    print("[Bot S] Stream ingester starting (maxSupportedTransactionVersion=1 + sampler + dedupe)...")
+    print("[Bot S] Stream ingester starting (no pump suffix filter + v1 + sampler + dedupe)...")
     print(f"[Bot S] Connecting to Helius WS: {HELIUS_WS_URL}")
 
     delay = 5
