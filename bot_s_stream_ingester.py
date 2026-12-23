@@ -6,6 +6,7 @@ import redis
 import ssl
 import certifi
 from datetime import datetime, timezone
+from collections import deque
 from dotenv import load_dotenv
 
 ssl_context = ssl.create_default_context(cafile=certifi.where())
@@ -36,13 +37,33 @@ STREAM_TICKS = "STREAM_TICKS"
 ACTIVE_TOKENS = "ACTIVE_TOKENS"
 
 STATS_INTERVAL = 30
-MIN_SOL_THRESHOLD = 0.05   # lowered from 0.1
+MIN_SOL_THRESHOLD = 0.05
+
+# Signature dedupe (last N signatures)
+SEEN_SIGS = deque(maxlen=2000)
+SEEN_SET = set()
+
+# Sampler for no_pump_mint
+NO_PUMP_MINT_SAMPLES = []
+MAX_NO_PUMP_SAMPLES = 8
 
 def push_tick(msg: dict):
     r.rpush(STREAM_TICKS, json.dumps(msg))
 
+def is_duplicate(sig: str) -> bool:
+    if not sig:
+        return False
+    if sig in SEEN_SET:
+        return True
+    SEEN_SIGS.append(sig)
+    SEEN_SET.add(sig)
+    # Trim set if deque dropped something
+    while len(SEEN_SET) > len(SEEN_SIGS):
+        # Shouldn't normally happen, but keep them in sync
+        SEEN_SET.discard(SEEN_SIGS[0])
+    return False
+
 def find_token_deltas(pre: list, post: list) -> list[dict]:
-    """Match balances by (accountIndex, mint)."""
     pre_map = {}
     for b in pre:
         key = (b.get("accountIndex"), b.get("mint"))
@@ -78,10 +99,13 @@ def find_token_deltas(pre: list, post: list) -> list[dict]:
     return deltas
 
 def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
+    signature = event.get("signature")
+    if is_duplicate(signature):
+        return None, "duplicate_sig"
+
     tx = event.get("transaction", {})
     meta = tx.get("meta", {})
 
-    signature = event.get("signature")
     slot = event.get("slot")
     ts = event.get("blockTime") or int(datetime.now().timestamp())
 
@@ -90,6 +114,18 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     deltas = find_token_deltas(pre, post)
 
     if not deltas:
+        # Sample a few raw no_pump_mint payloads
+        if len(NO_PUMP_MINT_SAMPLES) < MAX_NO_PUMP_SAMPLES:
+            sample = {
+                "signature": signature,
+                "slot": slot,
+                "pre_len": len(pre),
+                "post_len": len(post),
+                "has_meta": bool(meta),
+                "log_messages": meta.get("logMessages", [])[:5] if meta else [],
+            }
+            NO_PUMP_MINT_SAMPLES.append(sample)
+            print(f"[Bot S] SAMPLE no_pump_mint #{len(NO_PUMP_MINT_SAMPLES)}: {json.dumps(sample)[:400]}")
         return None, "no_pump_mint"
 
     # Find the first delta whose mint is in ACTIVE_TOKENS
@@ -136,7 +172,6 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
 
     price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else None
 
-    # Find signer
     message = tx.get("transaction", {}).get("message", {})
     account_keys = message.get("accountKeys", [])
     trader = None
@@ -185,7 +220,7 @@ def build_pumpfun_swaps_subscription():
     }
 
 async def run_stream_ingester():
-    print("[Bot S] Stream ingester starting (no program check + multi-delta + 0.05 SOL)...")
+    print("[Bot S] Stream ingester starting (sampler + dedupe + 0.05 SOL)...")
     print(f"[Bot S] Connecting to Helius WS: {HELIUS_WS_URL}")
 
     delay = 5
