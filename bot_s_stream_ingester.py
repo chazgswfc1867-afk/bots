@@ -39,11 +39,9 @@ ACTIVE_TOKENS = "ACTIVE_TOKENS"
 STATS_INTERVAL = 30
 MIN_SOL_THRESHOLD = 0.05
 
-# Signature dedupe (last N signatures)
 SEEN_SIGS = deque(maxlen=2000)
 SEEN_SET = set()
 
-# Sampler for no_pump_mint
 NO_PUMP_MINT_SAMPLES = []
 MAX_NO_PUMP_SAMPLES = 8
 
@@ -57,9 +55,7 @@ def is_duplicate(sig: str) -> bool:
         return True
     SEEN_SIGS.append(sig)
     SEEN_SET.add(sig)
-    # Trim set if deque dropped something
     while len(SEEN_SET) > len(SEEN_SIGS):
-        # Shouldn't normally happen, but keep them in sync
         SEEN_SET.discard(SEEN_SIGS[0])
     return False
 
@@ -114,7 +110,6 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     deltas = find_token_deltas(pre, post)
 
     if not deltas:
-        # Sample a few raw no_pump_mint payloads
         if len(NO_PUMP_MINT_SAMPLES) < MAX_NO_PUMP_SAMPLES:
             sample = {
                 "signature": signature,
@@ -128,7 +123,6 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
             print(f"[Bot S] SAMPLE no_pump_mint #{len(NO_PUMP_MINT_SAMPLES)}: {json.dumps(sample)[:400]}")
         return None, "no_pump_mint"
 
-    # Find the first delta whose mint is in ACTIVE_TOKENS
     delta_info = None
     for d in deltas:
         if r.sismember(ACTIVE_TOKENS, d["mint"]):
@@ -214,13 +208,13 @@ def build_pumpfun_swaps_subscription():
                 "encoding": "jsonParsed",
                 "transactionDetails": "full",
                 "showRewards": False,
-                "maxSupportedTransactionVersion": 0
+                "maxSupportedTransactionVersion": 1
             }
         ]
     }
 
 async def run_stream_ingester():
-    print("[Bot S] Stream ingester starting (sampler + dedupe + 0.05 SOL)...")
+    print("[Bot S] Stream ingester starting (maxSupportedTransactionVersion=1 + sampler + dedupe)...")
     print(f"[Bot S] Connecting to Helius WS: {HELIUS_WS_URL}")
 
     delay = 5
@@ -242,7 +236,7 @@ async def run_stream_ingester():
 
                 sub_msg = build_pumpfun_swaps_subscription()
                 await ws.send(json.dumps(sub_msg))
-                print("[Bot S] Sent subscription for AMM + bonding curve programs")
+                print("[Bot S] Sent subscription for AMM + bonding curve programs (tx version 1)")
 
                 async def print_stats():
                     nonlocal raw_notifications, ticks_emitted, discard_reasons
