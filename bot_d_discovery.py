@@ -18,9 +18,17 @@ YOUR_PASSWORD = os.getenv("YOUR_PASSWORD")
 
 ACTIVE_TOKENS = "ACTIVE_TOKENS"
 STREAM_DISCOVERY = "STREAM_DISCOVERY"
+STREAM_TICKS = "STREAM_TICKS"          # Redis LIST (Bot S rpush; Bot X / Bot W read by index)
+DISCARDED_MINTS = "DISCARDED_MINTS"    # Redis SET of mints removed from ACTIVE_TOKENS
 
 MAX_AGE_SECONDS = 15 * 60  # 15 minutes
 MAX_ACTIVE_TOKENS = 12     # temporary cap – reduce if latency is still high
+
+# Early-discard (quiet mint) settings
+EARLY_DISCARD_AFTER_SECONDS = 5 * 60   # mint must have been in ACTIVE_TOKENS for ~5 minutes
+EARLY_DISCARD_MIN_TICKS = 4            # fewer than this many ticks -> quiet
+EARLY_DISCARD_MIN_SOL_VOLUME = 1.5     # less than this total SOL volume -> quiet
+EARLY_DISCARD_CHECK_INTERVAL = 30      # run early-discard check every 30 seconds
 
 r = redis.Redis(
     host=YOUR_HOST,
@@ -29,6 +37,90 @@ r = redis.Redis(
     password=YOUR_PASSWORD,
     decode_responses=True
 )
+
+# ---------------------------------------
+# Per-mint tracking (in-memory; mirrored to TOKEN_METADATA:{mint})
+# ---------------------------------------
+mint_stats = {}        # mint -> {"added_at": int, "ticks": int, "sol_volume": float}
+discarded_mints = set()  # in-memory mirror of DISCARDED_MINTS
+tick_cursor = 0        # next STREAM_TICKS list index to read (non-destructive)
+
+
+def ingest_new_ticks():
+    """
+    Read new STREAM_TICKS entries non-destructively with LRANGE from a tracked
+    list index. Bot X and Bot W read the same list by their own indices, so this
+    never removes or alters anything they consume.
+    """
+    global tick_cursor
+    try:
+        length = r.llen(STREAM_TICKS)
+        if length < tick_cursor:
+            # list was reset (e.g. Redis flush) -> restart cursor
+            tick_cursor = 0
+        if length <= tick_cursor:
+            return
+
+        items = r.lrange(STREAM_TICKS, tick_cursor, length - 1)
+        tick_cursor += len(items)
+
+        for raw in items:
+            try:
+                tick = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(tick, dict) or tick.get("type") != "swap_tick":
+                continue
+            mint = tick.get("mint")
+            if not mint:
+                continue
+
+            st = mint_stats.get(mint)
+            if st is None:
+                st = {"added_at": None, "ticks": 0, "sol_volume": 0.0}
+                mint_stats[mint] = st
+
+            try:
+                sol = abs(float(tick.get("sol_amount") or 0))
+            except (TypeError, ValueError):
+                sol = 0.0
+
+            st["ticks"] += 1
+            st["sol_volume"] += sol
+
+            key = f"TOKEN_METADATA:{mint}"
+            if r.exists(key):
+                r.hset(key, mapping={
+                    "ticks": st["ticks"],
+                    "sol_volume": round(st["sol_volume"], 9),
+                })
+    except Exception as e:
+        print(f"[Bot D] tick tracking error: {e}")
+
+
+def get_mint_stats(mint, meta, now):
+    st = mint_stats.get(mint)
+    if st is None:
+        st = {"added_at": None, "ticks": 0, "sol_volume": 0.0}
+        try:
+            st["ticks"] = int(meta.get("ticks", 0) or 0)
+            st["sol_volume"] = float(meta.get("sol_volume", 0) or 0)
+        except (TypeError, ValueError):
+            pass
+        mint_stats[mint] = st
+
+    if not st.get("added_at"):
+        try:
+            st["added_at"] = int(meta.get("added_at") or 0) or now
+        except (TypeError, ValueError):
+            st["added_at"] = now
+    return st
+
+
+def mark_discarded(mint):
+    discarded_mints.add(mint)
+    r.sadd(DISCARDED_MINTS, mint)
+    r.hset(f"TOKEN_METADATA:{mint}", "discarded_at", int(time.time()))
 
 # ---------------------------------------
 # Birdeye fetch
@@ -64,7 +156,8 @@ def fetch_new_tokens():
 
         for t in items:
             mint = t.get("address")
-            if not mint or not mint.endswith("pump"):
+            # pump suffix filter removed – non-pump mints may now be added to ACTIVE_TOKENS
+            if not mint:  # was: if not mint or not mint.endswith("pump"):
                 continue
 
             listed = t.get("recent_listing_time")
@@ -112,12 +205,24 @@ def fetch_new_tokens():
 # ---------------------------------------
 
 def add_active_token(mint, creator, ts):
+    added_at = int(time.time())
     r.sadd(ACTIVE_TOKENS, mint)
     r.hset(f"TOKEN_METADATA:{mint}", mapping={
         "mint": mint,
         "creator": creator,
-        "ts": ts
+        "ts": ts,
+        "added_at": added_at,
+        "ticks": 0,
+        "sol_volume": 0,
     })
+
+    # keep any ticks already counted for this mint before it was (re)added
+    prev = mint_stats.get(mint) or {}
+    mint_stats[mint] = {
+        "added_at": added_at,
+        "ticks": prev.get("ticks", 0),
+        "sol_volume": prev.get("sol_volume", 0.0),
+    }
 
     r.rpush(STREAM_DISCOVERY, json.dumps({
         "type": "new_token",
@@ -127,6 +232,7 @@ def add_active_token(mint, creator, ts):
     }))
 
 def cleanup_old_tokens():
+    """Age-based removal – hard backstop."""
     now = int(time.time())
     active = r.smembers(ACTIVE_TOKENS)
 
@@ -139,8 +245,42 @@ def cleanup_old_tokens():
         age = now - ts
 
         if age > MAX_AGE_SECONDS:
+            st = get_mint_stats(mint, meta, now)
             r.srem(ACTIVE_TOKENS, mint)
-            print(f"[Bot D] Removed old token {mint} (age {age}s)")
+            mark_discarded(mint)
+            print(
+                f"[Bot D] AGE DISCARD → {mint} (age={age}s, "
+                f"active={now - st['added_at']}s, ticks={st['ticks']}, vol={st['sol_volume']:.3f} SOL)"
+            )
+
+
+def early_discard_quiet_tokens():
+    """
+    Remove quiet mints early: after a mint has been in ACTIVE_TOKENS for
+    ~5 minutes, if it has < 4 ticks OR < 1.5 SOL total volume, drop it so a
+    fresher mint can take its place.
+    """
+    now = int(time.time())
+    active = r.smembers(ACTIVE_TOKENS)
+
+    for mint in active:
+        meta = r.hgetall(f"TOKEN_METADATA:{mint}")
+        if not meta:
+            continue
+
+        st = get_mint_stats(mint, meta, now)
+        active_for = now - st["added_at"]
+
+        if active_for >= EARLY_DISCARD_AFTER_SECONDS and (
+            st["ticks"] < EARLY_DISCARD_MIN_TICKS
+            or st["sol_volume"] < EARLY_DISCARD_MIN_SOL_VOLUME
+        ):
+            r.srem(ACTIVE_TOKENS, mint)
+            mark_discarded(mint)
+            print(
+                f"[Bot D] EARLY DISCARD → {mint} (active={active_for}s, "
+                f"ticks={st['ticks']}, vol={st['sol_volume']:.3f} SOL)"
+            )
 
 
 # ---------------------------------------
@@ -149,8 +289,11 @@ def cleanup_old_tokens():
 
 def run_discovery():
     print("[Bot D] Birdeye discovery bot started")
+    last_early_check = time.time()
 
     while True:
+        ingest_new_ticks()
+
         tokens = fetch_new_tokens()
 
         for t in tokens:
@@ -160,11 +303,22 @@ def run_discovery():
             if r.scard(ACTIVE_TOKENS) >= MAX_ACTIVE_TOKENS:
                 continue
 
+            # Do not re-add mints that were already discarded
+            if mint in discarded_mints or r.sismember(DISCARDED_MINTS, mint):
+                continue
+
             if not r.sismember(ACTIVE_TOKENS, mint):
                 add_active_token(mint, t["creator"], t["ts"])
-                print(f"[Bot D] NEW TOKEN → {mint}")
+                kind = "pump" if mint.endswith("pump") else "non-pump"
+                print(f"[Bot D] NEW TOKEN → {mint} ({kind})")
 
+        ingest_new_ticks()
         cleanup_old_tokens()
+
+        if time.time() - last_early_check >= EARLY_DISCARD_CHECK_INTERVAL:
+            early_discard_quiet_tokens()
+            last_early_check = time.time()
+
         time.sleep(5)
 
 if __name__ == "__main__":
