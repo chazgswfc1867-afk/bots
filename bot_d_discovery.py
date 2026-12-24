@@ -257,7 +257,7 @@ def cleanup_old_tokens():
 def early_discard_quiet_tokens():
     """
     Remove quiet mints early: after a mint has been in ACTIVE_TOKENS for
-    ~5 minutes, if it has < 4 ticks OR < 1.5 SOL total volume, drop it so a
+    ~5 minutes, if it has < 4 ticks AND < 1.5 SOL total volume, drop it so a
     fresher mint can take its place.
     """
     now = int(time.time())
@@ -273,7 +273,7 @@ def early_discard_quiet_tokens():
 
         if active_for >= EARLY_DISCARD_AFTER_SECONDS and (
             st["ticks"] < EARLY_DISCARD_MIN_TICKS
-            or st["sol_volume"] < EARLY_DISCARD_MIN_SOL_VOLUME
+            and st["sol_volume"] < EARLY_DISCARD_MIN_SOL_VOLUME
         ):
             r.srem(ACTIVE_TOKENS, mint)
             mark_discarded(mint)
