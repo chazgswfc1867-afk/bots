@@ -26,6 +26,15 @@ YOUR_PASSWORD = os.getenv("YOUR_PASSWORD")
 
 PUMP_AMM_PROGRAM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 PUMP_BONDING_CURVE_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+METEORA_DBC_PROGRAM = "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN"      # Meteora Dynamic Bonding Curve
+RAYDIUM_LAUNCHLAB_PROGRAM = "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj"  # Raydium LaunchLab
+
+SUBSCRIBED_PROGRAMS = [
+    PUMP_AMM_PROGRAM,
+    PUMP_BONDING_CURVE_PROGRAM,
+    METEORA_DBC_PROGRAM,
+    RAYDIUM_LAUNCHLAB_PROGRAM,
+]
 
 r = redis.Redis(
     host=YOUR_HOST,
@@ -300,6 +309,61 @@ def compute_sol_amount(meta: dict, tx: dict, mint: str, token_deltas: list[dict]
     return fp_delta, "fp_sol"
 
 
+def _user_keys(tx: dict, signer: str | None) -> set:
+    keys = _account_keys(tx)
+    fee_payer = _key_str(keys[0]) if keys else None
+    return {k for k in (signer, fee_payer) if k}
+
+
+def find_trader_swap(meta: dict, tx: dict, mint: str, token_deltas: list[dict],
+                    signer: str | None) -> tuple[float, float] | None:
+    """
+    Look for a swap of `mint` made by the trader (signer / fee payer) inside a transaction whose
+    largest SOL/WSOL movement is big enough to look like an LP / migration event.
+
+    Returns (trader_sol_delta, trader_token_delta) when ALL of these hold:
+      - the trader owns an account of `mint` whose balance changed (clear active-mint token delta);
+      - the trader has their own WSOL token delta, or (no WSOL anywhere in the tx) their own
+        native-SOL balance change of at least MIN_SOL_THRESHOLD;
+      - SOL and token moved in OPPOSITE directions for the trader (spent SOL & gained tokens = buy,
+        gained SOL & spent tokens = sell). Same-direction moves are liquidity add/remove, not a swap.
+    Otherwise returns None (the transaction stays an LP event).
+
+    trader_sol_delta uses the trader's own sign: < 0 spent SOL (buy), > 0 received SOL (sell),
+    i.e. the existing swap_tick convention.
+    """
+    user_keys = _user_keys(tx, signer)
+    if not user_keys:
+        return None
+
+    tok = sum(d["delta"] for d in token_deltas
+              if d.get("mint") == mint and d.get("owner") in user_keys and d.get("delta"))
+    if abs(tok) <= SOL_DELTA_EPSILON:
+        return None
+
+    wsol = find_wsol_deltas(meta.get("preTokenBalances", []), meta.get("postTokenBalances", []))
+    user_wsol = [d for d in wsol if d.get("owner") in user_keys]
+    sol = None
+    if user_wsol:
+        sol = sum(d["delta"] for d in user_wsol)
+    elif not wsol:
+        pre_sol = meta.get("preBalances", []) or []
+        post_sol = meta.get("postBalances", []) or []
+        keys = _account_keys(tx)
+        native = []
+        for i in range(min(len(pre_sol), len(post_sol), len(keys))):
+            if _key_str(keys[i]) in user_keys:
+                native.append((post_sol[i] - pre_sol[i]) / 1e9)
+        if native:
+            sol = max(native, key=abs)
+    if sol is None or abs(sol) < MIN_SOL_THRESHOLD:
+        return None
+
+    if (sol < 0) == (tok < 0):
+        return None   # same direction => liquidity add/remove by the trader
+    return sol, tok
+
+
 def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     signature = event.get("signature")
     if is_duplicate(signature):
@@ -354,6 +418,24 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
         return None, "no_sol_delta"
 
     if abs(sol_amount) > LP_SOL_THRESHOLD:
+        # A migration / pool-creation (e.g. MigrateV2 + CreatePool) can be bundled with a real swap
+        # of the active mint. If the trader clearly swapped the active mint, emit that swap instead.
+        swap = find_trader_swap(meta, tx, mint, deltas, signer)
+        if swap is not None and signer:
+            sol_amount, token_amount = swap
+            side = "buy" if sol_amount < 0 else "sell"
+            return {
+                "type": "swap_tick",
+                "mint": mint,
+                "price": abs(sol_amount) / abs(token_amount),
+                "token_amount": token_amount,
+                "sol_amount": sol_amount,
+                "side": side,
+                "wallet": signer,
+                "slot": slot,
+                "ts": ts,
+                "signature": signature,
+            }, None
         return {
             "type": "lp_event",
             "mint": mint,
@@ -400,7 +482,7 @@ def build_pumpfun_swaps_subscription():
             {
                 "vote": False,
                 "failed": False,
-                "accountInclude": [PUMP_AMM_PROGRAM, PUMP_BONDING_CURVE_PROGRAM]
+                "accountInclude": list(SUBSCRIBED_PROGRAMS)
             },
             {
                 "commitment": "processed",
@@ -471,7 +553,7 @@ def process_frame(raw) -> tuple[int, int, dict]:
             ticks_inc += 1
             print(
                 f"[Bot S] tick → mint={tick['mint']} "
-                f"side={tick['side']} "
+                f"side={tick.get('side') or ('lp_' + str(tick.get('direction')))} "
                 f"sol={tick['sol_amount']} "
                 f"sig={tick['signature']}"
             )
@@ -576,7 +658,7 @@ async def run_stream_ingester():
 
                 sub_msg = build_pumpfun_swaps_subscription()
                 await ws.send(json.dumps(sub_msg))
-                print("[Bot S] Sent subscription for AMM + bonding curve programs (tx version 1)")
+                print("[Bot S] Sent subscription for pump AMM + pump bonding curve + Meteora DBC + Raydium LaunchLab programs (tx version 1)")
 
                 await ws_reader(ws)
                 print(f"[Bot S] WebSocket reader ended normally (no close exception). Reconnecting in {delay}s...")
