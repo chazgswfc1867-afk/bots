@@ -59,6 +59,9 @@ class DiffMetricState:
         # Recent buy timestamps for density check
         self.recent_buy_ts = deque(maxlen=30)   # last ~30 buys
 
+        # Raw SOL flow for the multi-tick buy-flow clause: (ts, side, sol)
+        self.flow5s = deque()
+
         # Cooldown
         self.last_signal_ts = 0
 
@@ -129,6 +132,11 @@ class DiffMetricState:
             while self.recent_buy_ts and self.recent_buy_ts[0] < ts - 8:
                 self.recent_buy_ts.popleft()
 
+        # ---------- Raw buy/sell SOL over the last 5s ----------
+        self.flow5s.append((ts, side, sol))
+        while self.flow5s and self.flow5s[0][0] < ts - 5:
+            self.flow5s.popleft()
+
         # =================================================
         # Signal logic  (balanced – more substance required)
         # =================================================
@@ -150,7 +158,20 @@ class DiffMetricState:
             (sum30s >= 35 and diff30s > 8)
         )
 
-        volume_signal = short_signal or medium_signal
+        # Multi-tick buy-flow path: steady buying (>= 1.8 SOL of buys in 5s,
+        # with buys >= 80% of the 5s SOL flow), evaluated on buy ticks only
+        buy_flow_signal = False
+        if side == "buy":
+            buy_sol_5s  = sum(x for _, sd, x in self.flow5s if sd == "buy")
+            sell_sol_5s = sum(x for _, sd, x in self.flow5s if sd == "sell")
+            flow_total_5s = buy_sol_5s + sell_sol_5s
+            buy_flow_signal = (
+                buy_sol_5s >= 1.8 and
+                flow_total_5s > 0 and
+                buy_sol_5s / flow_total_5s >= 0.80
+            )
+
+        volume_signal = short_signal or medium_signal or buy_flow_signal
 
 
         # 2. Wallet-velocity – soft
@@ -168,7 +189,7 @@ class DiffMetricState:
             prices = [p for _, p in self.recent_prices]
             low = min(prices)
             current = prices[-1]
-            if low > 0 and (current - low) / low > 0.22:   # relaxed for testing
+            if low > 0 and (current - low) / low > 0.30:   # relaxed for testing
                 price_ok = False
 
 
