@@ -364,6 +364,138 @@ def find_trader_swap(meta: dict, tx: dict, mint: str, token_deltas: list[dict],
     return sol, tok
 
 
+
+# --- Swap-leg correction from decoded jsonParsed inner transfers ---
+# Some pools (e.g. Pump AMM with Token-2022 transfer fees) pay swap fees in the base token to
+# separate fee accounts. find_token_deltas returns one entry per changed token account, and the
+# first active-mint entry can be a tiny fee receipt instead of the trader's amount, inflating
+# price. Same-pool round trips (sell + buy in one tx) also net out in pre/post balances, so the
+# recorded SOL/token amounts are only the small net difference. The decoded token transfers in
+# the inner instructions, grouped by top-level instruction, give the real per-leg amounts.
+FEE_FRAGMENT_RATIO = 0.5   # chosen delta < 50% of the leg's traded amount => it was a fee/side account
+swap_leg_fix_counts = {"fee_fix": 0, "rt_fix": 0, "errors": 0}
+
+
+def _all_account_keys(tx: dict, meta: dict) -> list:
+    keys = [_key_str(k) for k in _account_keys(tx)]
+    la = (meta or {}).get("loadedAddresses") or {}
+    return keys + list(la.get("writable", []) or []) + list(la.get("readonly", []) or [])
+
+
+def _token_account_map(tx: dict, meta: dict) -> dict:
+    """token account pubkey -> (owner, mint, decimals) from pre/post token balances."""
+    keys = _all_account_keys(tx, meta)
+    m = {}
+    for b in (meta.get("preTokenBalances") or []) + (meta.get("postTokenBalances") or []):
+        idx = b.get("accountIndex")
+        if isinstance(idx, int) and 0 <= idx < len(keys) and keys[idx]:
+            dec = ((b.get("uiTokenAmount") or {}).get("decimals"))
+            m[keys[idx]] = (b.get("owner"), b.get("mint"), dec)
+    return m
+
+
+def _parsed_token_transfers(tx: dict, meta: dict, acct_map: dict) -> list:
+    """Decoded SPL token transfers (top-level and inner) with their outer instruction index.
+    Returns dicts {outer, mint, src, dst, amt} with amt in UI units."""
+    msg = (tx or {}).get("transaction", {}).get("message", {}) or {}
+    res = []
+
+    def add(ix, outer):
+        if not isinstance(ix, dict):
+            return
+        p = ix.get("parsed")
+        if not isinstance(p, dict) or p.get("type") not in ("transfer", "transferChecked"):
+            return
+        inf = p.get("info") or {}
+        src, dst = inf.get("source"), inf.get("destination")
+        if "tokenAmount" in inf:
+            ta = inf.get("tokenAmount") or {}
+            try:
+                amt = float(ta.get("uiAmountString") if ta.get("uiAmountString") not in (None, "") else ta.get("uiAmount"))
+            except (TypeError, ValueError):
+                return
+            mint = inf.get("mint")
+        elif "amount" in inf and "lamports" not in inf:
+            # plain SPL transfer: no mint / decimals in the instruction, resolve via balances
+            info_acct = acct_map.get(src) or acct_map.get(dst)
+            if not info_acct or info_acct[2] is None:
+                return
+            try:
+                amt = int(inf.get("amount")) / (10 ** int(info_acct[2]))
+            except (TypeError, ValueError):
+                return
+            mint = info_acct[1]
+        else:
+            return   # system transfer or unrecognised
+        res.append({"outer": outer, "mint": mint, "src": src, "dst": dst, "amt": amt})
+
+    for i, ix in enumerate(msg.get("instructions") or []):
+        add(ix, i)
+    for g in meta.get("innerInstructions") or []:
+        if not isinstance(g, dict):
+            continue
+        for ix in g.get("instructions") or []:
+            add(ix, g.get("index"))
+    return res
+
+
+def _classify_leg(mt: list, acct_map: dict, vault_owners: set) -> tuple[float, str]:
+    """(token_amount, direction) for the mint transfers of one swap leg."""
+    srcs = {x["src"] for x in mt}
+    if len(srcs) == 1:
+        so = (acct_map.get(next(iter(srcs))) or (None,))[0]
+        if so is not None and so in vault_owners:
+            return max(x["amt"] for x in mt), "buy"     # pool vault pays out base (+ fees)
+        return sum(x["amt"] for x in mt), "sell"        # trader pays in base (+ fees)
+    return max(x["amt"] for x in mt), "multi"           # router / multi-source
+
+
+def swap_legs_for(tx: dict, meta: dict, mint: str) -> list:
+    """Group decoded transfers of `mint` by top-level instruction into swap legs.
+    Each leg: {outer, tok, dir, wsol}. vault owners = owners holding both a WSOL account and a
+    `mint` account in this transaction."""
+    acct_map = _token_account_map(tx, meta)
+    wsol_owners = {o for (o, m, _d) in acct_map.values() if m == WSOL_MINT and o}
+    mint_owners = {o for (o, m, _d) in acct_map.values() if m == mint and o}
+    vault_owners = wsol_owners & mint_owners
+
+    groups: dict = {}
+    wsol_groups: dict = {}
+    for x in _parsed_token_transfers(tx, meta, acct_map):
+        if x["mint"] == mint:
+            groups.setdefault(x["outer"], []).append(x)
+        elif x["mint"] == WSOL_MINT:
+            wsol_groups.setdefault(x["outer"], []).append(x)
+    legs = []
+    for o in sorted(groups, key=lambda v: (v is None, v)):
+        tok, dirn = _classify_leg(groups[o], acct_map, vault_owners)
+        legs.append({"outer": o, "tok": tok, "dir": dirn,
+                     "wsol": sum(w["amt"] for w in wsol_groups.get(o, []))})
+    return legs
+
+
+def correct_swap_leg_amounts(tx: dict, meta: dict, mint: str,
+                            token_amount: float, sol_amount: float) -> tuple[float, float, str | None]:
+    """Correct fee-fragment token deltas and netted round trips on a swap_tick.
+    Returns (token_amount, sol_amount, fix) where fix is 'fee_fix', 'rt_fix' or None.
+    Any problem (missing/unparsed inner instructions, unexpected shape) leaves values unchanged."""
+    try:
+        legs = swap_legs_for(tx, meta, mint)
+        if not legs:
+            return token_amount, sol_amount, None
+        dirs = {l["dir"] for l in legs}
+        if len(legs) >= 2 and "buy" in dirs and "sell" in dirs and all(l["wsol"] > 0 for l in legs):
+            ts = 1.0 if token_amount > 0 else -1.0
+            ss = 1.0 if sol_amount > 0 else -1.0
+            return ts * sum(l["tok"] for l in legs), ss * sum(l["wsol"] for l in legs), "rt_fix"
+        if len(legs) == 1 and legs[0]["tok"] > 0 and abs(token_amount) < FEE_FRAGMENT_RATIO * legs[0]["tok"]:
+            ts = 1.0 if token_amount > 0 else -1.0
+            return ts * legs[0]["tok"], sol_amount, "fee_fix"
+    except Exception:
+        swap_leg_fix_counts["errors"] += 1
+    return token_amount, sol_amount, None
+
+
 def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     signature = event.get("signature")
     if is_duplicate(signature):
@@ -450,6 +582,12 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
 
     if abs(sol_amount) < MIN_SOL_THRESHOLD:
         return None, "sol_too_small"
+
+    # Swap-leg correction (fee-account fragment / same-pool round trip). Falls back to the
+    # existing amounts on any problem. Only swap_ticks reach here; lp_events returned above.
+    token_amount, sol_amount, leg_fix = correct_swap_leg_amounts(tx, meta, mint, token_amount, sol_amount)
+    if leg_fix:
+        swap_leg_fix_counts[leg_fix] += 1
 
     price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else None
 
@@ -617,7 +755,9 @@ async def print_stats_loop():
             f"dropped_q={queue_stats['dropped_q']}  wq={tick_write_queue.qsize()}  "
             f"written={queue_stats['ticks_written']}  "
             f"sol_src=[wsol={sol_source_counts['wsol']}, non_fp_sol={sol_source_counts['non_fp_sol']}, "
-            f"fp_sol={sol_source_counts['fp_sol']}]"
+            f"fp_sol={sol_source_counts['fp_sol']}]  "
+            f"leg_fix=[fee_fix={swap_leg_fix_counts['fee_fix']}, rt_fix={swap_leg_fix_counts['rt_fix']}, "
+            f"errors={swap_leg_fix_counts['errors']}]"
         )
         proc_counters["raw_notifications"] = 0
         proc_counters["ticks_emitted"] = 0
