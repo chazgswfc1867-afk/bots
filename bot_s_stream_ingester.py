@@ -152,6 +152,154 @@ def find_token_deltas(pre: list, post: list) -> list[dict]:
                 })
     return deltas
 
+WSOL_MINT = "So11111111111111111111111111111111111111112"
+SOL_DELTA_EPSILON = 1e-9   # ignore dust / rounding noise when picking a SOL delta
+LP_SOL_THRESHOLD = 50      # abs(sol_amount) above this is treated as an LP event
+
+# Diagnostic: which tier supplied sol_amount (cumulative, printed in STATS)
+sol_source_counts = {"wsol": 0, "non_fp_sol": 0, "fp_sol": 0}
+
+
+def _ui_amount(b: dict) -> float:
+    ui = (b or {}).get("uiTokenAmount") or {}
+    try:
+        if ui.get("uiAmount") is not None:
+            return float(ui["uiAmount"])
+        if ui.get("uiAmountString") not in (None, ""):
+            return float(ui["uiAmountString"])
+        if ui.get("amount") is not None:
+            return int(ui["amount"]) / (10 ** int(ui.get("decimals", 0)))
+    except (TypeError, ValueError):
+        pass
+    return 0.0
+
+
+def find_wsol_deltas(pre: list, post: list) -> list[dict]:
+    """WSOL token-balance changes, matched by (accountIndex, mint) like find_token_deltas."""
+    pre_map = {}
+    for b in pre or []:
+        if b.get("mint") == WSOL_MINT:
+            pre_map[(b.get("accountIndex"), b.get("mint"))] = b
+
+    out = []
+    seen = set()
+    for b in post or []:
+        if b.get("mint") != WSOL_MINT:
+            continue
+        key = (b.get("accountIndex"), b.get("mint"))
+        seen.add(key)
+        pre_b = pre_map.get(key)
+        delta = _ui_amount(b) - (_ui_amount(pre_b) if pre_b else 0.0)
+        if abs(delta) > SOL_DELTA_EPSILON:
+            out.append({"delta": delta, "owner": b.get("owner"), "accountIndex": b.get("accountIndex")})
+
+    for key, pre_b in pre_map.items():
+        if key not in seen:
+            delta = -_ui_amount(pre_b)   # WSOL account closed during the tx
+            if abs(delta) > SOL_DELTA_EPSILON:
+                out.append({"delta": delta, "owner": pre_b.get("owner"), "accountIndex": pre_b.get("accountIndex")})
+    return out
+
+
+def _account_keys(tx: dict) -> list:
+    msg = (tx or {}).get("transaction", {}).get("message", {}) or {}
+    return msg.get("accountKeys", []) or []
+
+
+def _key_str(ak) -> str | None:
+    if isinstance(ak, dict):
+        return ak.get("pubkey")
+    if isinstance(ak, str):
+        return ak
+    return None
+
+
+def find_signer(tx: dict) -> str | None:
+    for ak in _account_keys(tx):
+        if isinstance(ak, dict) and ak.get("signer"):
+            return ak.get("pubkey")
+    return None
+
+
+def compute_sol_amount(meta: dict, tx: dict, mint: str, token_deltas: list[dict],
+                       signer: str | None) -> tuple[float | None, str | None]:
+    """
+    Improved SOL amount for a swap, returned in the EXISTING sign convention:
+      sol_amount < 0  => trader spent SOL   => buy
+      sol_amount > 0  => trader received SOL => sell
+
+    Magnitude (3 tiers):
+      1. WSOL token-balance deltas (mint == WSOL_MINT): largest absolute delta.
+      2. Largest absolute native-SOL balance change among non-fee-payer accounts (index > 0).
+      3. Fee-payer native-SOL delta (postBalances[0] - preBalances[0]) - original logic.
+
+    Sign: pool/vault/curve WSOL or SOL deltas have the OPPOSITE sign of the trader's, so the
+    sign is taken from the trader's perspective where possible:
+      a. If the chosen tier-1/tier-2 delta belongs to the signer / fee payer, use its own sign
+         (same perspective as the fee-payer delta).
+      b. Otherwise use the trader's token-delta direction for this mint: trader gained tokens
+         => buy => negative; trader lost tokens => sell => positive. If the trader's own token
+         account is not identifiable, the pool-side token delta (opposite) is used instead.
+      c. Otherwise fall back to the fee-payer SOL delta sign, then to the raw delta sign.
+    Tier 3 keeps the original fee-payer sign unchanged.
+    """
+    pre_sol = meta.get("preBalances", []) or []
+    post_sol = meta.get("postBalances", []) or []
+    keys = _account_keys(tx)
+    fee_payer = _key_str(keys[0]) if keys else None
+    user_keys = {k for k in (signer, fee_payer) if k}
+
+    fp_delta = None
+    if len(pre_sol) > 0 and len(post_sol) > 0:
+        fp_delta = (post_sol[0] - pre_sol[0]) / 1e9
+
+    def trader_sign_from_tokens() -> float | None:
+        same_mint = [d for d in token_deltas if d.get("mint") == mint]
+        for d in same_mint:                      # trader's own token account
+            if d.get("owner") in user_keys and d.get("delta"):
+                return -1.0 if d["delta"] > 0 else 1.0
+        pool_side = [d for d in same_mint if d.get("owner") not in user_keys and d.get("delta")]
+        if pool_side:                            # pool vault: opposite direction to the trader
+            d = max(pool_side, key=lambda x: abs(x["delta"]))
+            return -1.0 if d["delta"] < 0 else 1.0
+        return None
+
+    def orient(magnitude: float, own_sign_delta: float | None) -> float:
+        if own_sign_delta is not None:
+            return magnitude if own_sign_delta > 0 else -magnitude
+        sgn = trader_sign_from_tokens()
+        if sgn is None and fp_delta is not None and abs(fp_delta) > SOL_DELTA_EPSILON:
+            sgn = 1.0 if fp_delta > 0 else -1.0
+        if sgn is None:
+            sgn = 1.0
+        return sgn * magnitude
+
+    # Tier 1: WSOL token balance changes
+    wsol = find_wsol_deltas(meta.get("preTokenBalances", []), meta.get("postTokenBalances", []))
+    if wsol:
+        best = max(wsol, key=lambda d: abs(d["delta"]))
+        user_wsol = [d for d in wsol if d.get("owner") in user_keys]
+        own = max(user_wsol, key=lambda d: abs(d["delta"]))["delta"] if user_wsol else None
+        return orient(abs(best["delta"]), own), "wsol"
+
+    # Tier 2: largest native SOL change among non-fee-payer accounts
+    best_i, best_d = None, 0.0
+    n = min(len(pre_sol), len(post_sol))
+    for i in range(1, n):
+        d = (post_sol[i] - pre_sol[i]) / 1e9
+        if abs(d) > abs(best_d):
+            best_i, best_d = i, d
+    if best_i is not None and abs(best_d) > SOL_DELTA_EPSILON:
+        owner_i = _key_str(keys[best_i]) if best_i < len(keys) else None
+        own = best_d if (owner_i is not None and owner_i in user_keys) else None
+        return orient(abs(best_d), own), "non_fp_sol"
+
+    # Tier 3: original fee-payer delta
+    if fp_delta is None:
+        return None, None
+    return fp_delta, "fp_sol"
+
+
 def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     signature = event.get("signature")
     if is_duplicate(signature):
@@ -197,16 +345,15 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     if token_amount == 0:
         return None, "zero_token_delta"
 
-    pre_sol = meta.get("preBalances", [])
-    post_sol = meta.get("postBalances", [])
-    sol_amount = None
-    if len(pre_sol) > 0 and len(post_sol) > 0:
-        sol_amount = (post_sol[0] - pre_sol[0]) / 1e9
+    signer = find_signer(tx)
+    sol_amount, sol_source = compute_sol_amount(meta, tx, mint, deltas, signer)
+    if sol_source:
+        sol_source_counts[sol_source] = sol_source_counts.get(sol_source, 0) + 1
 
     if sol_amount is None:
         return None, "no_sol_delta"
 
-    if abs(sol_amount) > 50:
+    if abs(sol_amount) > LP_SOL_THRESHOLD:
         return {
             "type": "lp_event",
             "mint": mint,
@@ -224,13 +371,7 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
 
     price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else None
 
-    message = tx.get("transaction", {}).get("message", {})
-    account_keys = message.get("accountKeys", [])
-    trader = None
-    for ak in account_keys:
-        if isinstance(ak, dict) and ak.get("signer"):
-            trader = ak.get("pubkey")
-            break
+    trader = signer
     if not trader:
         return None, "no_signer"
 
@@ -392,7 +533,9 @@ async def print_stats_loop():
             f"active_mints={active_count}  discards=[{reasons_str}]  "
             f"q={frame_queue.qsize()}  max_lag={queue_stats['max_lag_ms']:.0f}ms  "
             f"dropped_q={queue_stats['dropped_q']}  wq={tick_write_queue.qsize()}  "
-            f"written={queue_stats['ticks_written']}"
+            f"written={queue_stats['ticks_written']}  "
+            f"sol_src=[wsol={sol_source_counts['wsol']}, non_fp_sol={sol_source_counts['non_fp_sol']}, "
+            f"fp_sol={sol_source_counts['fp_sol']}]"
         )
         proc_counters["raw_notifications"] = 0
         proc_counters["ticks_emitted"] = 0
