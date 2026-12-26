@@ -17,6 +17,10 @@ STREAM_TICKS = "STREAM_TICKS"
 STREAM_DIFF_TICKS = "STREAM_DIFF_TICKS"
 STREAM_DIFF_METRIC = "QUEUE_BUY"
 
+# Per-mint cooldown after a buy signal, in seconds (was 12). A mint cannot
+# re-signal until more than this many seconds have passed since its last buy signal.
+SIGNAL_COOLDOWN_SEC = 300
+
 r = redis.Redis(
     host=YOUR_HOST,
     port=YOUR_PORT,
@@ -220,8 +224,8 @@ class DiffMetricState:
             density_ok = False
 
 
-        # 6. Cooldown
-        cooldown_ok = (ts - self.last_signal_ts) > 12
+        # 6. Cooldown (per mint, SIGNAL_COOLDOWN_SEC after the last buy signal)
+        cooldown_ok = (ts - self.last_signal_ts) > SIGNAL_COOLDOWN_SEC
 
         signal_buy = (
             volume_signal and
