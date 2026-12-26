@@ -63,6 +63,9 @@ class ExitMetricState:
 
         self.last_exit_check_ts = 0
         self.partial_done = False   # at most one PARTIAL_EXIT per position
+        # Previous evaluated tick's raw price-stop hits (single-print confirmation)
+        self.prev_drawdown = False
+        self.prev_from_entry_stop = False
 
     def prune(self, window: deque, now_ts: int, seconds: int):
         cutoff = now_ts - seconds
@@ -150,17 +153,24 @@ class ExitMetricState:
         density_collapse = warmed_up and (buys_5s <= 1 and sells_5s >= 2)
 
         # 4. Drawdown from high-water mark
-        drawdown = False
+        drawdown_now = False
         if self.high_water and price and self.high_water > 0:
             dd = (self.high_water - price) / self.high_water
             if dd >= 0.18:                      # 18 % off the high since entry
-                drawdown = True
+                drawdown_now = True
 
         # 5. From entry price (optional hard stop)
-        from_entry_stop = False
+        from_entry_now = False
         if self.entry_price and price and self.entry_price > 0:
             if (price - self.entry_price) / self.entry_price <= -0.25:
-                from_entry_stop = True
+                from_entry_now = True
+
+        # Require the price stop on two consecutive evaluated ticks so one
+        # bad print cannot force an exit.
+        drawdown = drawdown_now and self.prev_drawdown
+        from_entry_stop = from_entry_now and self.prev_from_entry_stop
+        self.prev_drawdown = drawdown_now
+        self.prev_from_entry_stop = from_entry_now
 
         should_full_exit = time_stop or sell_pressure or density_collapse or drawdown or from_entry_stop
 
