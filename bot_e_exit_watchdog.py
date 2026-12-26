@@ -18,6 +18,10 @@ STREAM_TICKS = "STREAM_TICKS"
 POSITIONS_KEY = "QUEUE_POSITIONS"
 QUEUE_SELL = "QUEUE_SELL"
 
+# Seconds after entry before density_collapse / sell_pressure may fire.
+# Their 5s windows start empty, so the first couple of sells can trip them.
+WARMUP_GRACE_SECONDS = 12
+
 r = redis.Redis(
     host=YOUR_HOST,
     port=YOUR_PORT,
@@ -58,6 +62,7 @@ class ExitMetricState:
         self.recent_sell_ts = deque(maxlen=40)
 
         self.last_exit_check_ts = 0
+        self.partial_done = False   # at most one PARTIAL_EXIT per position
 
     def prune(self, window: deque, now_ts: int, seconds: int):
         cutoff = now_ts - seconds
@@ -127,12 +132,14 @@ class ExitMetricState:
         # Exit logic
         # -------------------------------------------------
         hold_seconds = ts - self.entry_ts
+        age_sec = hold_seconds if hold_seconds > 0 else 0
+        warmed_up = age_sec >= WARMUP_GRACE_SECONDS
 
         # 1. Hard time stop
         time_stop = hold_seconds > 300          # 5 minutes
 
         # 2. Strong sell-side acceleration
-        sell_pressure = (
+        sell_pressure = warmed_up and (
             (diff2s <= -8) or
             (diff3s <= -10) or
             (diff5s <= -12) or
@@ -140,7 +147,7 @@ class ExitMetricState:
         )
 
         # 3. Density collapse (buys dry up while sells appear)
-        density_collapse = (buys_5s <= 1 and sells_5s >= 2)
+        density_collapse = warmed_up and (buys_5s <= 1 and sells_5s >= 2)
 
         # 4. Drawdown from high-water mark
         drawdown = False
@@ -161,7 +168,7 @@ class ExitMetricState:
         should_partial = False
         if (not should_full_exit) and self.entry_price and price:
             pnl_pct = (price - self.entry_price) / self.entry_price
-            if pnl_pct >= 0.35 and (diff3s < 0 or buys_5s <= 1):
+            if (not self.partial_done) and pnl_pct >= 0.35 and (diff3s < 0 or buys_5s <= 1):
                 should_partial = True
 
         return {
@@ -236,6 +243,13 @@ def run_exit_watchdog():
             for m in list(exit_states.keys()):
                 if m not in open_mints:
                     del exit_states[m]
+                    last_signal_ts.pop(m, None)
+
+            # FULL_EXIT deletes the state, so exiting_mints must be cleared
+            # against the open positions themselves; otherwise a later
+            # re-entry of the same mint is ignored forever.
+            for m in list(exiting_mints):
+                if m not in open_mints:
                     exiting_mints.discard(m)
                     last_signal_ts.pop(m, None)
 
@@ -310,6 +324,7 @@ def run_exit_watchdog():
 
                 elif result["should_partial"]:
                     push_sell_signal(mint, symbol, "PARTIAL_EXIT", "profit_take_momentum_fade")
+                    state.partial_done = True
                     last_signal_ts[mint] = now
 
             time.sleep(0.15)
