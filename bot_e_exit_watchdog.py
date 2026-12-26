@@ -56,6 +56,9 @@ class ExitMetricState:
         # Price tracking
         self.recent_prices = deque(maxlen=40)
         self.high_water = entry_price   # highest price seen since entry
+        # A higher price seen on one evaluated tick; it only raises high_water
+        # once the next evaluated tick also prints above high_water.
+        self.pending_high = None
 
         # Buy / sell density
         self.recent_buy_ts = deque(maxlen=40)
@@ -113,8 +116,22 @@ class ExitMetricState:
         if price is not None and price > 0:
             price = float(price)
             self.recent_prices.append((ts, price))
-            if self.high_water is None or price > self.high_water:
+            # 2-tick high-water confirmation: a single bad high print must not
+            # inflate high_water and make the next normal ticks look like a drawdown.
+            if self.high_water is None:
                 self.high_water = price
+                self.pending_high = None
+            elif price > self.high_water:
+                if self.pending_high is not None:
+                    # Advance only to the level both ticks agree on, never to an
+                    # unconfirmed spike.
+                    confirmed = min(self.pending_high, price)
+                    self.high_water = max(self.high_water, confirmed)
+                    self.pending_high = price if price > self.high_water else None
+                else:
+                    self.pending_high = price
+            else:
+                self.pending_high = None
 
         # Density
         if side == "buy":
