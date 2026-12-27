@@ -21,6 +21,60 @@ STREAM_DIFF_METRIC = "QUEUE_BUY"
 # re-signal until more than this many seconds have passed since its last buy signal.
 SIGNAL_COOLDOWN_SEC = 300
 
+# ---------------------------------------------------------
+# Shadow / logging-only metrics (observational; never affect signal_buy)
+# ---------------------------------------------------------
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+# Single-wallet concentration: flag when the largest buyer wallet accounts for
+# more than this share of the buy SOL in the last 5s.
+SINGLE_WALLET_CONCENTRATION_SOFT_THRESHOLD = _env_float("SINGLE_WALLET_CONCENTRATION_THRESHOLD", 0.75)
+# Logging-only. Kept False on purpose: the concentration flag never blocks a signal.
+SINGLE_WALLET_CONCENTRATION_ENFORCE = False
+
+# Thin-book flag: observational only, set when the median price impact per SOL
+# over the last 10s is at least this many percent per SOL.
+THIN_BOOK_IMPACT_THRESHOLD = 15.0
+
+SHADOW_KEYS = (
+    "unique_buyers_5s", "unique_buyers_10s", "buyer_cohort_5s", "is_two_buyer_cohort",
+    "top_buyer_share_5s", "top_buyer_share_10s", "single_wallet_concentrated", "concentration_threshold",
+    "bot_w_wallets_buy", "bot_w_buy_ratio",
+    "avg_trade_sol_10s", "impact_pct_per_sol_10s", "thin_book_flag",
+)
+
+
+def _median(vals):
+    v = sorted(vals)
+    n = len(v)
+    if n == 0:
+        return None
+    mid = n // 2
+    return v[mid] if n % 2 else (v[mid - 1] + v[mid]) / 2.0
+
+
+def _fmt_pct(x):
+    return "n/a" if x is None else f"{x * 100:.1f}%"
+
+
+def _fmt_num(x, spec=".3f"):
+    return "n/a" if x is None else format(x, spec)
+
+
+def shadow_log_str(snapshot: dict) -> str:
+    return (
+        f"ub5s={snapshot['unique_buyers_5s']} ub10s={snapshot['unique_buyers_10s']} "
+        f"cohort5s={snapshot['buyer_cohort_5s']} "
+        f"top1_5s={_fmt_pct(snapshot['top_buyer_share_5s'])} top1_10s={_fmt_pct(snapshot['top_buyer_share_10s'])} "
+        f"conc_flag={snapshot['single_wallet_concentrated']} "
+        f"impact10s={_fmt_num(snapshot['impact_pct_per_sol_10s'], '.2f')}%/SOL "
+        f"avg_sol10s={_fmt_num(snapshot['avg_trade_sol_10s'])} thin={snapshot['thin_book_flag']}"
+    )
+
 r = redis.Redis(
     host=YOUR_HOST,
     port=YOUR_PORT,
@@ -71,6 +125,9 @@ class DiffMetricState:
 
         # Recent swap tick prices for the 5s price-velocity check: (ts, price or None)
         self.vel_prices = deque()
+
+        # Shadow metrics: recent swap ticks (ts, side, sol, wallet, price or None)
+        self.shadow_ticks = deque()
 
     def prune(self, window: deque, now_ts: int, seconds: int):
         cutoff = now_ts - seconds
@@ -270,6 +327,9 @@ class DiffMetricState:
         if signal_buy:
             self.last_signal_ts = ts
 
+        # ---------- Shadow metrics (logging only; computed after signal_buy) ----------
+        shadow = self._shadow_metrics(ts, side, sol, tick, price, wallet_velocity_snapshot)
+
         snapshot = {
             "type": "diff_metric",
             "mint": self.mint,
@@ -299,8 +359,93 @@ class DiffMetricState:
             "velocity_ok":      velocity_ok,
             "velocity_5s_pct_per_s": velocity_5s,
         }
+        snapshot.update(shadow)
 
         return snapshot
+
+    def _shadow_metrics(self, ts, side, sol, tick, price, wallet_velocity_snapshot):
+        """Observational metrics over [t - 10s, t]. Never used by signal_buy."""
+        try:
+            p_ok = None
+            try:
+                if price is not None and float(price) > 0:
+                    p_ok = float(price)
+            except (TypeError, ValueError):
+                p_ok = None
+            self.shadow_ticks.append((ts, side, sol, tick.get("wallet"), p_ok))
+            while self.shadow_ticks and self.shadow_ticks[0][0] < ts - 10:
+                self.shadow_ticks.popleft()
+
+            win10 = [x for x in self.shadow_ticks if ts - 10 <= x[0] <= ts]
+            win5 = [x for x in win10 if x[0] >= ts - 5]
+
+            def buyers(win):
+                return {w for _, sd, _, w, _ in win if sd == "buy" and w}
+
+            def top_share(win):
+                per = {}
+                total = 0.0
+                for _, sd, x, w, _ in win:
+                    if sd != "buy":
+                        continue
+                    total += x
+                    if w:
+                        per[w] = per.get(w, 0.0) + x
+                if total <= 0 or not per:
+                    return None
+                return max(per.values()) / total
+
+            ub5 = len(buyers(win5))
+            ub10 = len(buyers(win10))
+            cohort = "0" if ub5 == 0 else "1" if ub5 == 1 else "exactly_2" if ub5 == 2 else "3_plus"
+            top5 = top_share(win5)
+            top10 = top_share(win10)
+            concentrated = top5 is not None and top5 > SINGLE_WALLET_CONCENTRATION_SOFT_THRESHOLD
+
+            # Impact proxy: valid positive-price ticks with abs(sol) > 0
+            valid = [(x[4], x[2]) for x in win10 if x[4] is not None and x[4] > 0 and x[2] > 0]
+            # Drop isolated extreme prints (e.g. dust trades): a tick whose price is
+            # >2.5x or <0.4x BOTH neighbours is treated as a bad print.
+            if len(valid) >= 3:
+                kept = [valid[0]]
+                for i in range(1, len(valid) - 1):
+                    p_i, p_prev, p_next = valid[i][0], valid[i - 1][0], valid[i + 1][0]
+                    hi = p_i > 2.5 * p_prev and p_i > 2.5 * p_next
+                    lo = p_i < 0.4 * p_prev and p_i < 0.4 * p_next
+                    if not (hi or lo):
+                        kept.append(valid[i])
+                kept.append(valid[-1])
+                valid = kept
+            avg_sol = (sum(x for _, x in valid) / len(valid)) if valid else None
+            impact = None
+            if len(valid) >= 3:
+                steps = [abs(valid[i][0] / valid[i - 1][0] - 1.0) * 100.0 / valid[i][1]
+                         for i in range(1, len(valid))]
+                impact = _median(steps)
+            elif len(valid) == 2:
+                ps = [valid[0][0], valid[1][0]]
+                tot = valid[0][1] + valid[1][1]
+                impact = ((max(ps) / min(ps) - 1.0) * 100.0) / tot if tot > 0 else None
+            thin = impact is not None and impact >= THIN_BOOK_IMPACT_THRESHOLD
+
+            wv = wallet_velocity_snapshot or {}
+            return {
+                "unique_buyers_5s": ub5,
+                "unique_buyers_10s": ub10,
+                "buyer_cohort_5s": cohort,
+                "is_two_buyer_cohort": ub5 == 2,
+                "top_buyer_share_5s": top5,
+                "top_buyer_share_10s": top10,
+                "single_wallet_concentrated": concentrated,
+                "concentration_threshold": SINGLE_WALLET_CONCENTRATION_SOFT_THRESHOLD,
+                "bot_w_wallets_buy": wv.get("wallets_buy"),
+                "bot_w_buy_ratio": wv.get("buy_wallet_ratio"),
+                "avg_trade_sol_10s": avg_sol,
+                "impact_pct_per_sol_10s": impact,
+                "thin_book_flag": thin,
+            }
+        except Exception:
+            return {k: None for k in SHADOW_KEYS}
 
 
 def fetch_latest_wallet_velocity(mint: str, lookback: int = 40):
@@ -383,6 +528,8 @@ def run_diff_metric_engine():
                 "buys_last_5s": snapshot["buys_last_5s"],
                 "velocity_ok": snapshot["velocity_ok"],
                 "velocity_5s_pct_per_s": snapshot["velocity_5s_pct_per_s"],
+                # shadow / logging-only metrics
+                **{k: snapshot.get(k) for k in SHADOW_KEYS},
             }))
 
             print(
@@ -404,6 +551,7 @@ def run_diff_metric_engine():
                 f"vel={snapshot['velocity_ok']} "
                 f"vel5s={'n/a' if snapshot['velocity_5s_pct_per_s'] is None else format(snapshot['velocity_5s_pct_per_s'], '+.2f')} "
                 f"buys5s={snapshot['buys_last_5s']}) "
+                f"[shadow {shadow_log_str(snapshot)}] "
                 f"t={snapshot['ts']}"
             )
 
@@ -445,8 +593,19 @@ def run_diff_metric_engine():
                     "density_ok": snapshot["density_ok"],
                     "cooldown_ok": snapshot["cooldown_ok"],
                     "buys_last_5s": snapshot["buys_last_5s"],
+                    "velocity_ok": snapshot["velocity_ok"],
+                    "velocity_5s_pct_per_s": snapshot["velocity_5s_pct_per_s"],
+                    # shadow / logging-only metrics (never affect the signal)
+                    **{k: snapshot.get(k) for k in SHADOW_KEYS},
+                    "concentration_enforce": SINGLE_WALLET_CONCENTRATION_ENFORCE,
                 }))
-                print(f"[Bot X] BUY SIGNAL → mint={mint}")
+                print(
+                    f"[Bot X] BUY SIGNAL → mint={mint} t={snapshot['ts']} "
+                    f"vel5s={'n/a' if snapshot['velocity_5s_pct_per_s'] is None else format(snapshot['velocity_5s_pct_per_s'], '+.2f')} "
+                    f"[shadow {shadow_log_str(snapshot)}] "
+                    f"bot_w_wallets_buy={snapshot.get('bot_w_wallets_buy')} "
+                    f"conc_enforce={SINGLE_WALLET_CONCENTRATION_ENFORCE}"
+                )
 
 
         except Exception as e:
