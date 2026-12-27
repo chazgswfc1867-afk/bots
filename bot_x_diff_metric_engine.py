@@ -172,7 +172,7 @@ class DiffMetricState:
             buy_flow_signal = (
                 buy_sol_5s >= 1.8 and
                 flow_total_5s > 0 and
-                buy_sol_5s / flow_total_5s >= 0.80
+                buy_sol_5s / flow_total_5s >= 0.85
             )
 
         volume_signal = short_signal or medium_signal or buy_flow_signal
