@@ -22,6 +22,10 @@ QUEUE_SELL = "QUEUE_SELL"
 # Their 5s windows start empty, so the first couple of sells can trip them.
 WARMUP_GRACE_SECONDS = 12
 
+# Hard time stop: seconds after entry before a position is fully exited.
+# Checked both on tick arrival (ingest_tick) and by wall clock in the main loop.
+TIME_STOP_SECONDS = 300
+
 r = redis.Redis(
     host=YOUR_HOST,
     port=YOUR_PORT,
@@ -156,7 +160,7 @@ class ExitMetricState:
         warmed_up = age_sec >= WARMUP_GRACE_SECONDS
 
         # 1. Hard time stop
-        time_stop = hold_seconds > 300          # 5 minutes
+        time_stop = hold_seconds > TIME_STOP_SECONDS   # 5 minutes
 
         # 2. Strong sell-side acceleration
         sell_pressure = warmed_up and (
@@ -353,6 +357,26 @@ def run_exit_watchdog():
                     push_sell_signal(mint, symbol, "PARTIAL_EXIT", "profit_take_momentum_fade")
                     state.partial_done = True
                     last_signal_ts[mint] = now
+
+            # Wall-clock time stop: the tick-driven check above only runs when a
+            # new swap tick arrives for the mint, so a position whose mint goes
+            # quiet would otherwise stay open forever. This fires FULL_EXIT
+            # time_stop once TIME_STOP_SECONDS have passed since entry even with
+            # no ticks. It is a hard stop, so it does not wait on the 8s
+            # per-mint signal cooldown.
+            now = int(time.time())
+            for mint, state in list(exit_states.items()):
+                if mint in exiting_mints:
+                    continue
+                if now - state.entry_ts > TIME_STOP_SECONDS:
+                    symbol = next(
+                        (p.get("symbol", "UNKNOWN") for p in positions if p.get("mint") == mint),
+                        "UNKNOWN"
+                    )
+                    push_sell_signal(mint, symbol, "FULL_EXIT", "time_stop")
+                    exiting_mints.add(mint)
+                    last_signal_ts[mint] = now
+                    del exit_states[mint]
 
             time.sleep(0.15)
 
