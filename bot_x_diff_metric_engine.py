@@ -69,6 +69,9 @@ class DiffMetricState:
         # Cooldown
         self.last_signal_ts = 0
 
+        # Recent swap tick prices for the 5s price-velocity check: (ts, price or None)
+        self.vel_prices = deque()
+
     def prune(self, window: deque, now_ts: int, seconds: int):
         cutoff = now_ts - seconds
         while window and window[0][0] < cutoff:
@@ -128,6 +131,31 @@ class DiffMetricState:
         price = tick.get("price")
         if price is not None and price > 0:
             self.recent_prices.append((ts, float(price)))
+
+        # ---------- 5s price velocity ----------
+        # Earliest prior swap tick strictly earlier than this tick (ts < t_sig)
+        # within [t_sig - 5, t_sig). Ticks sharing this tick's timestamp are skipped.
+        # Block only if such a prior tick exists AND velocity <= 0%/s; if there is
+        # no prior tick in the window (or a price is missing), allow the signal.
+        p_sig = float(price) if price is not None and price > 0 else None
+        prev_vel = None
+        for t_prev, p_prev in reversed(self.vel_prices):
+            if t_prev >= ts:
+                continue
+            if t_prev < ts - 5:
+                break
+            prev_vel = (t_prev, p_prev)   # keep going back to the earliest tick in window
+        velocity_5s = None
+        velocity_ok = True
+        if prev_vel is not None:
+            t_prev, p_prev = prev_vel
+            if p_prev is not None and p_prev > 0 and p_sig is not None:
+                velocity_5s = ((p_sig / p_prev) - 1.0) * 100.0 / max(ts - t_prev, 1)
+                velocity_ok = velocity_5s > 0.0
+        # Record this tick after evaluating it against earlier ticks
+        self.vel_prices.append((ts, p_sig))
+        while self.vel_prices and self.vel_prices[0][0] < ts - 5:
+            self.vel_prices.popleft()
 
         # ---------- Buy density tracking ----------
         if side == "buy":
@@ -233,7 +261,8 @@ class DiffMetricState:
             price_ok and
             rising_ok and
             density_ok and
-            cooldown_ok
+            cooldown_ok and
+            velocity_ok
         )
 
         signal_sell = (diff7s <= -10) or (diff10s <= -12)
@@ -267,6 +296,8 @@ class DiffMetricState:
             "density_ok":       density_ok,
             "cooldown_ok":      cooldown_ok,
             "buys_last_5s":     buys_last_5s,
+            "velocity_ok":      velocity_ok,
+            "velocity_5s_pct_per_s": velocity_5s,
         }
 
         return snapshot
@@ -350,6 +381,8 @@ def run_diff_metric_engine():
                 "density_ok": snapshot["density_ok"],
                 "cooldown_ok": snapshot["cooldown_ok"],
                 "buys_last_5s": snapshot["buys_last_5s"],
+                "velocity_ok": snapshot["velocity_ok"],
+                "velocity_5s_pct_per_s": snapshot["velocity_5s_pct_per_s"],
             }))
 
             print(
@@ -368,6 +401,8 @@ def run_diff_metric_engine():
                 f"rise={snapshot['rising_ok']} "
                 f"dens={snapshot['density_ok']} "
                 f"cd={snapshot['cooldown_ok']} "
+                f"vel={snapshot['velocity_ok']} "
+                f"vel5s={'n/a' if snapshot['velocity_5s_pct_per_s'] is None else format(snapshot['velocity_5s_pct_per_s'], '+.2f')} "
                 f"buys5s={snapshot['buys_last_5s']}) "
                 f"t={snapshot['ts']}"
             )
