@@ -96,6 +96,15 @@ OWNER_PUBKEY = kp.pubkey()
 PARTIAL_EXIT_FRACTION = float(os.getenv("PARTIAL_EXIT_FRACTION", "0.33"))
 
 
+# Automatic sell retries (Bot F).
+# Total attempts per SELL signal = 1 initial attempt + SELL_MAX_RETRIES retries.
+SELL_MAX_RETRIES = int(os.getenv("SELL_MAX_RETRIES", "3"))
+SELL_RETRY_DELAY_SECONDS = float(os.getenv("SELL_RETRY_DELAY_SECONDS", "3"))
+# Slippage widens modestly on each retry: SLIPPAGE_BPS, +step, +2*step, ... capped.
+SELL_RETRY_SLIPPAGE_STEP_BPS = int(os.getenv("SELL_RETRY_SLIPPAGE_STEP_BPS", "500"))
+SELL_MAX_SLIPPAGE_BPS = int(os.getenv("SELL_MAX_SLIPPAGE_BPS", "9000"))
+
+
 QUEUE_SELL = "QUEUE_SELL"
 POSITIONS_KEY = "QUEUE_POSITIONS"
 
@@ -403,6 +412,78 @@ def wallet_token_delta_raw(tx_json, mint, owner_str):
         return None, None
 
 
+def sell_slippage_for_attempt(attempt: int) -> int:
+    """Slippage (bps) for a 0-based sell attempt; widens modestly per retry, capped."""
+    bps = SLIPPAGE_BPS + max(0, int(attempt)) * SELL_RETRY_SLIPPAGE_STEP_BPS
+    cap = max(SLIPPAGE_BPS, SELL_MAX_SLIPPAGE_BPS)
+    return int(min(bps, cap))
+
+
+def get_token_balance_checked(mint: str, owner: str):
+    """
+    Like get_token_balance_raw_safe, but distinguishes an RPC failure from a
+    genuine zero balance. Returns (raw_amount, ok). ok=False means the read failed.
+    """
+    try:
+        owner_pk = Pubkey.from_string(owner)
+        mint_pk = Pubkey.from_string(mint)
+        resp = sol_client.get_token_accounts_by_owner(
+            owner_pk,
+            TokenAccountOpts(mint=mint_pk, encoding="jsonParsed")
+        )
+        if isinstance(resp, dict):
+            if resp.get("error"):
+                return 0, False
+            result = resp.get("result")
+            if result is None:
+                return 0, False
+            accounts = result.get("value", []) or []
+        else:
+            accounts = getattr(resp, "value", None)
+            if accounts is None:
+                return 0, False
+
+        total = 0
+        for acc in accounts:
+            try:
+                if isinstance(acc, dict):
+                    parsed = acc["account"]["data"]["parsed"]
+                else:
+                    parsed = acc.account.data.parsed
+                total += int(parsed["info"]["tokenAmount"]["amount"])
+            except Exception:
+                continue
+        return total, True
+    except Exception as e:
+        print(f"[balance] RPC failed: {e}")
+        return 0, False
+
+
+def signature_status_once(sig: str):
+    """Single status check: True (landed ok), False (landed with error), None (unknown/not found)."""
+    try:
+        resp = sol_client.get_signature_statuses([str(sig)], search_transaction_history=True)
+        if isinstance(resp, dict):
+            vals = ((resp.get("result") or {}).get("value")) or [None]
+            val = vals[0]
+            if val is None:
+                return None
+            if val.get("err") is not None:
+                return False
+            status = str(val.get("confirmationStatus") or "").lower()
+            return True if status in ("confirmed", "finalized") else None
+        val = resp.value[0] if getattr(resp, "value", None) else None
+        if val is None:
+            return None
+        if val.err is not None:
+            return False
+        status = str(getattr(val, "confirmation_status", "") or "").lower()
+        return True if ("confirmed" in status or "finalized" in status) else None
+    except Exception as e:
+        print(f"[confirm] RPC status check failed: {e}")
+        return None
+
+
 def find_position_for_mint(positions: List[Dict[str, Any]], mint: str) -> Dict[str, Any] | None:
     for p in positions:
         if p.get("mint") == mint:
@@ -553,8 +634,12 @@ def run_seller():
                 amount_to_sell = onchain_raw
 
 
-        # Market data snapshot at execution time
-        md = fetch_market_overview(mint)
+        # Market data snapshot at execution time (informational only)
+        try:
+            md = fetch_market_overview(mint) or {}
+        except Exception as e:
+            print(f"[Bot F] Market overview unavailable for {symbol}: {e}")
+            md = {}
         price = md.get("price")
         liquidity = md.get("liquidity")
         v1m = md.get("v1m")
@@ -562,104 +647,205 @@ def run_seller():
         trade1m = md.get("trade1m")
         trade5m = md.get("trade5m")
 
-        try:
-            quote = get_jupiter_quote(
-                input_mint=mint,
-                output_mint=BASE_MINT,
-                amount_in=amount_to_sell,
-                slippage_bps=SLIPPAGE_BPS,
-            )
-        except requests.exceptions.HTTPError as e:
-            status = getattr(e.response, "status_code", None)
-            if status == 400:
-                print(f"[Bot F] Permanent quote failure (400) for {symbol} — likely dust or illiquid. Skipping this SELL.")
-                if amount_to_sell < 10_000:
-                    print(f"[Bot F] Marking {symbol} as dust and closing position.")
-                    positions = [p for p in positions if p.get("mint") != mint]
-                    save_open_positions(positions)
+        # ----------------------------------------------------
+        # Sell with automatic retries.
+        # The position stays in QUEUE_POSITIONS until a sell is confirmed
+        # on-chain (or the on-chain balance is confirmed to be 0 after a
+        # submitted tx). Each retry re-checks the on-chain balance and
+        # fetches a fresh Jupiter quote.
+        # ----------------------------------------------------
+        total_attempts = SELL_MAX_RETRIES + 1
+        submitted_sigs = []      # signatures of txs we managed to send
+        sold = False
+        sold_sig = None
+        already_gone = False     # balance confirmed 0 after a submitted tx (late landing)
+        last_error = None
+        balance_before = onchain_raw
+
+        for attempt in range(total_attempts):
+            attempt_no = attempt + 1
+            if attempt > 0:
+                print(
+                    f"[Bot F] 🔁 Retry {attempt}/{SELL_MAX_RETRIES} for {symbol} ({mint}) "
+                    f"in {SELL_RETRY_DELAY_SECONDS}s — last error: {last_error}"
+                )
+                time.sleep(SELL_RETRY_DELAY_SECONDS)
+
+                # Did an earlier submitted tx land late?
+                late_ok = None
+                for prev_sig in submitted_sigs:
+                    st = signature_status_once(prev_sig)
+                    if st is True:
+                        late_ok = prev_sig
+                        break
+
+                bal_now, bal_ok = get_token_balance_checked(mint, str(OWNER_PUBKEY))
+                if not bal_ok:
+                    last_error = "on-chain balance check failed (RPC)"
+                    print(f"[Bot F] ⚠️ Could not read on-chain balance for {symbol} before retry — will retry")
+                    continue
+
+                if late_ok is not None:
+                    print(f"[Bot F] ✅ Earlier sell tx {late_ok} for {symbol} confirmed late — treating as executed")
+                    sold = True
+                    sold_sig = late_ok
+                    break
+
+                if bal_now <= 0:
+                    if submitted_sigs:
+                        print(
+                            f"[Bot F] ✅ On-chain balance for {symbol} is now 0 after a submitted sell tx "
+                            f"— treating the sell as already filled"
+                        )
+                        already_gone = True
+                        sold = True
+                        sold_sig = submitted_sigs[-1]
+                    else:
+                        last_error = "on-chain balance is 0 and no sell tx was submitted"
+                        print(f"[Bot F] ⚠️ On-chain balance for {symbol} is 0 but no sell tx was submitted — keeping position")
+                    break
+
+                if action == "PARTIAL_EXIT" and submitted_sigs and bal_now < balance_before:
+                    print(
+                        f"[Bot F] ✅ Partial sell for {symbol} appears filled late "
+                        f"(balance {balance_before} -> {bal_now}) — treating as executed"
+                    )
+                    sold = True
+                    sold_sig = submitted_sigs[-1]
+                    onchain_raw = balance_before
+                    break
+
+                # Re-size from the fresh on-chain balance.
+                balance_before = bal_now
+                onchain_raw = bal_now
+                if action == "FULL_EXIT":
+                    amount_to_sell = bal_now
+                elif amount_to_sell > bal_now:
+                    amount_to_sell = bal_now
+
+            slippage_bps = sell_slippage_for_attempt(attempt)
+            print(f"[Bot F] Sell attempt {attempt_no}/{total_attempts} for {symbol} — amount={amount_to_sell}, slippage={slippage_bps} bps")
+
+            # --- fresh quote ---
+            try:
+                quote = get_jupiter_quote(
+                    input_mint=mint,
+                    output_mint=BASE_MINT,
+                    amount_in=amount_to_sell,
+                    slippage_bps=slippage_bps,
+                )
+            except requests.exceptions.HTTPError as e:
+                status = getattr(e.response, "status_code", None)
+                last_error = f"Jupiter quote HTTP {status}"
+                print(f"[Bot F] Failed to get Jupiter quote for {symbol} (attempt {attempt_no}): {e}")
                 continue
-            print(f"[Bot F] Failed to get Jupiter quote for {symbol}: {e}")
+            except Exception as e:
+                last_error = f"Jupiter quote error: {e}"
+                print(f"[Bot F] Failed to get Jupiter quote for {symbol} (attempt {attempt_no}): {e}")
+                continue
+
+            out_raw = quote.get("outAmount", "0")
+            try:
+                sol_out_est = int(out_raw) / 1e9
+            except (ValueError, TypeError):
+                sol_out_est = float(out_raw) / 1e9
+
+            sol_in = float(pos.get("sol_in", 0.0))
+            pnl_sol_est = sol_out_est - sol_in
+
+            log_execute_this_sell(symbol, mint, amount_to_sell, quote, action, reason)
+
+            print(
+                f"[Bot F] On-chain balance check → recorded={current_amount}, "
+                f"onchain={onchain_raw}, selling={amount_to_sell}"
+            )
+
+            logger.info(
+                f"[EXEC_SELL] {symbol} | mint={mint} | price={price} | "
+                f"recorded_raw={current_amount} | onchain_raw={onchain_raw} | "
+                f"amount_to_sell={amount_to_sell} | action={action} | attempt={attempt_no}/{total_attempts} | "
+                f"slippage_bps={slippage_bps} | "
+                f"sol_in={sol_in:.8f} | sol_out_est={sol_out_est:.8f} | "
+                f"pnl_sol_est={pnl_sol_est:.8f} | liquidity={liquidity} | "
+                f"vol_1m={v1m} | vol_5m={v5m} | trades_1m={trade1m} | "
+                f"trades_5m={trade5m} | reason={reason}"
+            )
+
+            # --- build swap tx ---
+            try:
+                swap_tx_b64 = get_jupiter_swap_tx(quote, OWNER_PUBKEY)
+            except Exception as e:
+                last_error = f"Jupiter swap build error: {e}"
+                print(f"[Bot F] Failed to get Jupiter swap tx for {symbol} (attempt {attempt_no}): {e}")
+                continue
+
+            # --- sign & send ---
+            try:
+                sig = send_signed_tx(swap_tx_b64, kp)
+            except Exception as e:
+                sig = None
+                print(f"[Bot F] Failed to send swap tx for {symbol} (attempt {attempt_no}): {e}")
+
+            if not sig:
+                last_error = "send failed / no signature returned"
+                print(f"[Bot F] ❌ Sell FAILED for {symbol} (attempt {attempt_no}) — no signature returned & not updating position")
+                continue
+
+            submitted_sigs.append(sig)
+            time.sleep(3)
+
+            confirmed = confirm_tx_ok(sig)
+            if confirmed is None:
+                after_raw, after_ok = get_token_balance_checked(mint, str(OWNER_PUBKEY))
+                if after_ok and after_raw < balance_before:
+                    print(f"[Bot F] ⚠️ Sell status unknown for tx {sig}, but token balance dropped "
+                          f"{balance_before} -> {after_raw} — treating as executed")
+                    confirmed = True
+            if confirmed is not True:
+                state = "FAILED on-chain" if confirmed is False else "NOT confirmed (status unknown)"
+                last_error = f"tx {sig} {state}"
+                print(f"[Bot F] ❌ Sell {state} — tx {sig} (attempt {attempt_no}) — not updating position")
+                continue
+
+            sold = True
+            sold_sig = sig
+            break
+
+        if not sold:
+            # Retry limit exhausted (or balance vanished without a submitted tx):
+            # keep the position and say so loudly.
+            held_raw, held_ok = get_token_balance_checked(mint, str(OWNER_PUBKEY))
+            held_txt = str(held_raw) if held_ok else "unknown (RPC error)"
+            print(
+                f"[Bot F] 🛑 SELL GAVE UP for {symbol} ({mint}) after {total_attempts} attempt(s) "
+                f"(1 initial + up to {SELL_MAX_RETRIES} retries). Last error: {last_error}. "
+                f"On-chain balance: {held_txt}. Position KEPT in {POSITIONS_KEY} — manual action may be required."
+            )
+            logger.error(
+                f"[SELL_GAVE_UP] {symbol} | mint={mint} | action={action} | attempts={total_attempts} | "
+                f"submitted_txs={','.join(submitted_sigs) or 'none'} | last_error={last_error} | "
+                f"onchain_raw={held_txt} | position_kept=True"
+            )
             continue
-        except Exception as e:
-            print(f"[Bot F] Failed to get Jupiter quote for {symbol}: {e}")
-            continue
 
+        sig = sold_sig
+        if already_gone:
+            print(f"[Bot F] ✅ Sell treated as filled for {symbol} (balance 0 on-chain) — updating position")
+            logger.info(
+                f"[EXEC_SELL_LATE_FILL] {symbol} | mint={mint} | tx={sig} | action={action}"
+            )
+        else:
+            sell_tx_json = fetch_tx_json(sig) if sig else None
+            sell_sol_delta = wallet_sol_delta(sell_tx_json, str(OWNER_PUBKEY)) if sell_tx_json else None
+            if sell_sol_delta is not None:
+                print(f"[Bot F] Wallet SOL change for sell tx: {sell_sol_delta / 1e9:.9f} SOL (incl. fees/rent)")
 
+            print(f"[Bot F] ✅ Sell executed for {symbol} — tx sig: {sig} & confirmed on-chain — updating position")
 
-        # -------------------------
-        # Convert outAmount → SOL
-        # -------------------------
-        out_raw = quote.get("outAmount", "0")
-
-        try:
-            sol_out_est = int(out_raw) / 1e9
-        except ValueError:
-            sol_out_est = float(out_raw) / 1e9
-
-        sol_in = float(pos.get("sol_in", 0.0))
-        pnl_sol_est = sol_out_est - sol_in
-
-        log_execute_this_sell(symbol, mint, amount_to_sell, quote, action, reason)
-
-        print(
-            f"[Bot F] On-chain balance check → recorded={current_amount}, "
-            f"onchain={onchain_raw}, selling={amount_to_sell}"
-        )
-
-        logger.info(
-            f"[EXEC_SELL] {symbol} | mint={mint} | price={price} | "
-            f"recorded_raw={current_amount} | onchain_raw={onchain_raw} | "
-            f"amount_to_sell={amount_to_sell} | action={action} | "
-            f"sol_in={sol_in:.8f} | sol_out_est={sol_out_est:.8f} | "
-            f"pnl_sol_est={pnl_sol_est:.8f} | liquidity={liquidity} | "
-            f"vol_1m={v1m} | vol_5m={v5m} | trades_1m={trade1m} | "
-            f"trades_5m={trade5m} | reason={reason}"
-        )
-
-        try:
-            swap_tx_b64 = get_jupiter_swap_tx(quote, OWNER_PUBKEY)
-        except Exception as e:
-            print(f"[Bot F] Failed to get Jupiter swap tx for {symbol}: {e}")
-            continue
-
-        try:
-            sig = send_signed_tx(swap_tx_b64, kp)
-        except Exception as e:
-            print(f"[Bot F] Failed to send swap tx for {symbol}: {e}")
-            continue
-
-        if not sig:
-            print(f"[Bot F] ❌ Sell FAILED for {symbol} — no signature returned & not updating position")
-            continue
-
-        time.sleep(3)
-
-        confirmed = confirm_tx_ok(sig)
-        if confirmed is None:
-            after_raw = get_token_balance_raw_safe(mint, str(OWNER_PUBKEY))
-            if after_raw < onchain_raw:
-                print(f"[Bot F] ⚠️ Sell status unknown for tx {sig}, but token balance dropped "
-                      f"{onchain_raw} -> {after_raw} — treating as executed")
-                confirmed = True
-        if confirmed is not True:
-            state = "FAILED on-chain" if confirmed is False else "NOT confirmed (status unknown)"
-            print(f"[Bot F] ❌ Sell {state} — tx {sig} — not updating position")
-            continue
-
-        sell_tx_json = fetch_tx_json(sig)
-        sell_sol_delta = wallet_sol_delta(sell_tx_json, str(OWNER_PUBKEY)) if sell_tx_json else None
-        if sell_sol_delta is not None:
-            print(f"[Bot F] Wallet SOL change for sell tx: {sell_sol_delta / 1e9:.9f} SOL (incl. fees/rent)")
-
-
-        print(f"[Bot F] ✅ Sell executed for {symbol} — tx sig: {sig} & confirmed on-chain — updating position")
-
-
-
-        logger.info(
-            f"[EXEC_SELL_CONFIRMED] {symbol} | mint={mint} | tx={sig} | "
-            f"price={price} | amount_sold={amount_to_sell} | action={action}"
-        )
+            logger.info(
+                f"[EXEC_SELL_CONFIRMED] {symbol} | mint={mint} | tx={sig} | "
+                f"price={price} | amount_sold={amount_to_sell} | action={action}"
+            )
 
         # Re-read positions under the lock so a concurrent Bot C write is not lost.
         with positions_lock():
@@ -671,12 +857,15 @@ def run_seller():
             # ----------------------------------------------------
             # FULL_EXIT → always close the position
             # ----------------------------------------------------
-            if action == "FULL_EXIT":
+            if action == "FULL_EXIT" or already_gone:
                 positions = [p for p in positions if p.get("mint") != mint]
                 print(f"[Bot F] Position closed for {symbol} ({mint}) ✅ Sell confirmed on-chain")
             else:
                 # PARTIAL_EXIT → update remaining based on on-chain balance
                 remaining = onchain_raw - amount_to_sell
+                post_raw, post_ok = get_token_balance_checked(mint, str(OWNER_PUBKEY))
+                if post_ok:
+                    remaining = post_raw
                 if remaining <= 0:
                     positions = [p for p in positions if p.get("mint") != mint]
                     print(f"[Bot F] Position closed for {symbol} ({mint})")
