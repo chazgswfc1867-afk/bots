@@ -315,13 +315,23 @@ def confirm_tx_ok(sig: str, attempts: int = 8, delay: float = 1.5):
     for _ in range(attempts):
         try:
             resp = sol_client.get_signature_statuses([str(sig)], search_transaction_history=True)
-            val = resp.value[0] if getattr(resp, "value", None) else None
-            if val is not None:
-                if val.err is not None:
-                    return False
-                status = str(getattr(val, "confirmation_status", "") or "").lower()
-                if "confirmed" in status or "finalized" in status:
-                    return True
+            if isinstance(resp, dict):
+                vals = ((resp.get("result") or {}).get("value")) or [None]
+                val = vals[0]
+                if val is not None:
+                    if val.get("err") is not None:
+                        return False
+                    status = str(val.get("confirmationStatus") or "").lower()
+                    if status in ("confirmed", "finalized"):
+                        return True
+            else:
+                val = resp.value[0] if getattr(resp, "value", None) else None
+                if val is not None:
+                    if val.err is not None:
+                        return False
+                    status = str(getattr(val, "confirmation_status", "") or "").lower()
+                    if "confirmed" in status or "finalized" in status:
+                        return True
         except Exception as e:
             print(f"[confirm] RPC status check failed: {e}")
         try:
