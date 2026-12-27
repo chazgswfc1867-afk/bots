@@ -20,11 +20,22 @@ QUEUE_SELL = "QUEUE_SELL"
 
 # Seconds after entry before density_collapse / sell_pressure may fire.
 # Their 5s windows start empty, so the first couple of sells can trip them.
-WARMUP_GRACE_SECONDS = 12
+WARMUP_GRACE_SECONDS = 25
 
 # Hard time stop: seconds after entry before a position is fully exited.
 # Checked both on tick arrival (ingest_tick) and by wall clock in the main loop.
 TIME_STOP_SECONDS = 300
+
+# Drawdown trail off high_water.
+# Early in a position (first INITIAL_DRAWDOWN_SECONDS) a wider tolerance is
+# allowed so normal early volatility does not force an exit. Once the position
+# is older than that, or once it has reached PROFIT_TIGHTEN_PCT profit, the
+# tighter trail applies. The profit tightening is latched per position so it
+# cannot flip back to the wider tolerance if the price later falls.
+INITIAL_DRAWDOWN_SECONDS = 45
+INITIAL_DRAWDOWN_PCT = 0.30
+TIGHT_DRAWDOWN_PCT = 0.18
+PROFIT_TIGHTEN_PCT = 0.20
 
 r = redis.Redis(
     host=YOUR_HOST,
@@ -73,6 +84,8 @@ class ExitMetricState:
         # Previous evaluated tick's raw price-stop hits (single-print confirmation)
         self.prev_drawdown = False
         self.prev_from_entry_stop = False
+        # Latched once high_water reaches +PROFIT_TIGHTEN_PCT over entry.
+        self.profit_tightened = False
 
     def prune(self, window: deque, now_ts: int, seconds: int):
         cutoff = now_ts - seconds
@@ -174,10 +187,19 @@ class ExitMetricState:
         density_collapse = warmed_up and (buys_5s <= 1 and sells_5s >= 2)
 
         # 4. Drawdown from high-water mark
+        # high_water only advances on a 2-tick confirmed high, so a single bad
+        # high print cannot latch the tighter trail.
+        if (not self.profit_tightened) and self.entry_price and self.entry_price > 0 \
+                and self.high_water and self.high_water >= self.entry_price * (1 + PROFIT_TIGHTEN_PCT):
+            self.profit_tightened = True
+        if age_sec < INITIAL_DRAWDOWN_SECONDS and not self.profit_tightened:
+            drawdown_limit = INITIAL_DRAWDOWN_PCT   # 30 % off the high in the first 45 s
+        else:
+            drawdown_limit = TIGHT_DRAWDOWN_PCT     # 18 % off the high after 45 s or once +20 %
         drawdown_now = False
         if self.high_water and price and self.high_water > 0:
             dd = (self.high_water - price) / self.high_water
-            if dd >= 0.18:                      # 18 % off the high since entry
+            if dd >= drawdown_limit:
                 drawdown_now = True
 
         # 5. From entry price (optional hard stop)
