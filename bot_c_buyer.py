@@ -82,6 +82,27 @@ OWNER_PUBKEY = kp.pubkey()
 QUEUE_IN = "QUEUE_BUY"
 QUEUE_POSITIONS = "QUEUE_POSITIONS"
 
+# Hard cap on SOL spent per buy. BUY_SIZE_SOL may lower this but can never raise it.
+MAX_BUY_SOL = 0.01
+MAX_BUY_LAMPORTS = 10_000_000
+
+
+def resolve_buy_lamports():
+    raw = os.getenv("BUY_SIZE_SOL", "0.01")
+    try:
+        sol = float(raw)
+    except Exception:
+        print(f"[Bot C] BUY_SIZE_SOL={raw!r} is not a number; using {MAX_BUY_SOL} SOL")
+        sol = MAX_BUY_SOL
+    if not (sol > 0):
+        print(f"[Bot C] BUY_SIZE_SOL={sol} is not positive; using {MAX_BUY_SOL} SOL")
+        sol = MAX_BUY_SOL
+    lamports = int(sol * 1e9)
+    if lamports > MAX_BUY_LAMPORTS:
+        print(f"[Bot C] BUY_SIZE_SOL={sol} exceeds hard cap {MAX_BUY_SOL} SOL; clamping to cap")
+        lamports = MAX_BUY_LAMPORTS
+    return max(1, lamports)
+
 sol_client = Client(RPC_URL)
 
 # -------------------------
@@ -381,6 +402,136 @@ def save_open_positions(positions):
         r.rpush(QUEUE_POSITIONS, json.dumps(p))
 
 # ---------------------------------------------------------
+# Cross-process lock for QUEUE_POSITIONS.
+# Bot C and Bot F both rewrite the whole QUEUE_POSITIONS list
+# (delete + rpush). Without a lock, overlapping writes can drop a
+# newly bought position or resurrect a sold one.
+# ---------------------------------------------------------
+POSITIONS_LOCK_KEY = "LOCK_QUEUE_POSITIONS"
+
+class positions_lock:
+    def __init__(self, timeout=20.0, ttl_ms=30000):
+        self.timeout = timeout
+        self.ttl_ms = ttl_ms
+        self.token = uuid.uuid4().hex
+
+    def __enter__(self):
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                if r.set(POSITIONS_LOCK_KEY, self.token, nx=True, px=self.ttl_ms):
+                    return self
+            except Exception as e:
+                print(f"[positions_lock] Redis error: {e}")
+            if time.time() > deadline:
+                # Proceed rather than lose a fill/sell record; log loudly.
+                print("[positions_lock] WARNING: timed out waiting for QUEUE_POSITIONS lock; proceeding unlocked")
+                self.token = None
+                return self
+            time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        if self.token is None:
+            return False
+        try:
+            if r.get(POSITIONS_LOCK_KEY) == self.token:
+                r.delete(POSITIONS_LOCK_KEY)
+        except Exception as e:
+            print(f"[positions_lock] release error: {e}")
+        return False
+
+
+def confirm_tx_ok(sig: str, attempts: int = 8, delay: float = 1.5):
+    """
+    Confirm a sent transaction.
+    Returns True (landed, no error), False (landed with error), or None (unknown).
+    Uses RPC getSignatureStatuses first, then the Helius confirm helper.
+    """
+    try:
+        sig_obj = str(sig)
+    except Exception:
+        sig_obj = sig
+    for _ in range(attempts):
+        try:
+            resp = sol_client.get_signature_statuses([str(sig)], search_transaction_history=True)
+            val = resp.value[0] if getattr(resp, "value", None) else None
+            if val is not None:
+                if val.err is not None:
+                    return False
+                status = str(getattr(val, "confirmation_status", "") or "").lower()
+                if "confirmed" in status or "finalized" in status:
+                    return True
+        except Exception as e:
+            print(f"[confirm] RPC status check failed: {e}")
+        try:
+            if confirm_tx_landed(sig):
+                return True
+        except Exception:
+            pass
+        time.sleep(delay)
+    return None
+
+
+def fetch_tx_json(sig: str, attempts: int = 6, delay: float = 1.5):
+    """Fetch a confirmed transaction as jsonParsed JSON via RPC (supports v0/v1 txs)."""
+    for _ in range(attempts):
+        try:
+            resp = requests.post(
+                RPC_URL,
+                json={
+                    "jsonrpc": "2.0", "id": 1, "method": "getTransaction",
+                    "params": [sig, {"encoding": "jsonParsed", "commitment": "confirmed",
+                                     "maxSupportedTransactionVersion": 1}],
+                },
+                timeout=10,
+            )
+            res = resp.json().get("result")
+            if res:
+                return res
+        except Exception as e:
+            print(f"[tx] getTransaction failed: {e}")
+        time.sleep(delay)
+    return None
+
+
+def wallet_sol_delta(tx_json, owner_str):
+    """Lamport change of the wallet in this transaction (includes fees/rent)."""
+    try:
+        keys = tx_json["transaction"]["message"]["accountKeys"]
+        idx = None
+        for i, k in enumerate(keys):
+            pk = k.get("pubkey") if isinstance(k, dict) else k
+            if pk == owner_str:
+                idx = i
+                break
+        if idx is None:
+            return None
+        meta = tx_json["meta"]
+        return int(meta["postBalances"][idx]) - int(meta["preBalances"][idx])
+    except Exception:
+        return None
+
+
+def wallet_token_delta_raw(tx_json, mint, owner_str):
+    """Raw token balance change for (mint, owner) in this transaction, plus decimals."""
+    try:
+        meta = tx_json["meta"]
+        pre = 0
+        post = 0
+        decimals = None
+        for b in meta.get("preTokenBalances") or []:
+            if b.get("mint") == mint and b.get("owner") == owner_str:
+                pre += int(b["uiTokenAmount"]["amount"])
+                decimals = int(b["uiTokenAmount"]["decimals"])
+        for b in meta.get("postTokenBalances") or []:
+            if b.get("mint") == mint and b.get("owner") == owner_str:
+                post += int(b["uiTokenAmount"]["amount"])
+                decimals = int(b["uiTokenAmount"]["decimals"])
+        return post - pre, decimals
+    except Exception:
+        return None, None
+
+# ---------------------------------------------------------
 # Actual token amount from executed transaction
 # ---------------------------------------------------------
 
@@ -393,7 +544,7 @@ def get_actual_token_delta(sig: str, mint: str, owner_str: str):
 
     # Convert signature
     try:
-        sig_obj = SoldersSignature.from_string(sig)
+        sig_obj = str(sig)
     except Exception:
         sig_obj = sig
 
@@ -504,6 +655,8 @@ def fetch_latest_diff_snapshot(mint: str):
 
 def run_buyer():
     print("[Bot C] Buyer worker started")
+    print(f"[Bot C] Buy size: {resolve_buy_lamports()} lamports "
+          f"({resolve_buy_lamports() / 1e9:.4f} SOL); hard cap {MAX_BUY_LAMPORTS} lamports ({MAX_BUY_SOL} SOL) per buy")
 
     while True:
 
@@ -531,8 +684,19 @@ def run_buyer():
             print(f"[Bot C] Skipping {symbol} due to risk_action={risk_action}")
             continue
 
-        amount_base_sol = float(os.getenv("BUY_SIZE_SOL", "0.01"))
-        amount_base_lamports = int(amount_base_sol * 1e9)
+        # Do not buy a mint that is already an open position (no doubling up).
+        if any(p.get("mint") == mint for p in load_open_positions()):
+            print(f"[Bot C] Skipping {symbol} ({mint}) — already an open position")
+            continue
+
+        amount_base_lamports = resolve_buy_lamports()
+        amount_base_sol = amount_base_lamports / 1e9
+        if amount_base_lamports > MAX_BUY_LAMPORTS:
+            print(f"[Bot C] Refusing buy: {amount_base_lamports} lamports exceeds cap {MAX_BUY_LAMPORTS}")
+            continue
+        print(f"[Bot C] Buy size for this trade: {amount_base_lamports} lamports ({amount_base_sol:.4f} SOL)")
+
+        balance_before_raw = get_token_balance_raw_safe(mint, str(OWNER_PUBKEY))
 
         # ----------------------------------------------------
         # Jupiter Quote
@@ -602,13 +766,23 @@ def run_buyer():
             print(f"[Bot C] Buy FAILED for {symbol} — not recording position")
             continue
  
-        time.sleep(5)
+        time.sleep(3)
 
-        if not confirm_tx_landed(sig):
-            print(f"[Bot C] ❌ Buy FAILED on-chain — not recording position")
+        confirmed = confirm_tx_ok(sig)
+        if confirmed is False:
+            print(f"[Bot C] ❌ Buy FAILED on-chain — tx {sig} — not recording position")
             continue
 
-        print(f"[Bot C] ✅ Buy confirmed on-chain — recording position")
+        balance_after_raw = get_token_balance_raw_safe(mint, str(OWNER_PUBKEY))
+        if confirmed is None:
+            # Status unknown: only record if tokens actually arrived.
+            if balance_after_raw > balance_before_raw:
+                print(f"[Bot C] ⚠️ Buy status unknown for tx {sig}, but token balance increased — recording position")
+            else:
+                print(f"[Bot C] ❌ Buy NOT confirmed — tx {sig} — not recording position")
+                continue
+        else:
+            print(f"[Bot C] ✅ Buy confirmed on-chain — tx {sig} — recording position")
 
 
         # ----------------------------------------------------
@@ -638,13 +812,25 @@ def run_buyer():
         except Exception:
             decimals = 6
 
-        # Best source: current on-chain balance of the ATA
-        out_amount_raw = get_token_balance_raw_safe(mint, str(OWNER_PUBKEY))
+        # Tokens actually received by THIS buy: prefer the transaction's own
+        # token-balance delta, then the on-chain balance change, then the quote.
+        tx_json = fetch_tx_json(sig)
+        tx_delta, tx_decimals = wallet_token_delta_raw(tx_json, mint, str(OWNER_PUBKEY)) if tx_json else (None, None)
+        if tx_decimals is not None:
+            decimals = tx_decimals
+        sol_delta_lamports = wallet_sol_delta(tx_json, str(OWNER_PUBKEY)) if tx_json else None
 
-        if out_amount_raw <= 0:
-            # Last resort
+        if tx_delta is not None and tx_delta > 0:
+            out_amount_raw = tx_delta
+            print(f"[Bot C] Tokens received (tx delta): {out_amount_raw}")
+        elif balance_after_raw > balance_before_raw:
+            out_amount_raw = balance_after_raw - balance_before_raw
+            print(f"[Bot C] Tokens received (balance change): {out_amount_raw}")
+        else:
             out_amount_raw = int(quote.get("outAmount", 0))
             print(f"[Bot C] Using Jupiter quote as last resort: {out_amount_raw}")
+        if sol_delta_lamports is not None:
+            print(f"[Bot C] Wallet SOL change for buy tx: {sol_delta_lamports / 1e9:.9f} SOL (incl. fees/rent)")
 
         tokens_ui = out_amount_raw / (10 ** decimals)
 
@@ -652,51 +838,56 @@ def run_buyer():
         # ----------------------------------------------------
         # AGGREGATE MULTIPLE BUYS
         # ----------------------------------------------------
-        positions = load_open_positions()
-        existing = None
+        with positions_lock():
+            positions = load_open_positions()
+            existing = None
 
-        for p in positions:
-            if p.get("mint") == mint:
-                existing = p
-                break
+            for p in positions:
+                if p.get("mint") == mint:
+                    existing = p
+                    break
 
-        if existing:
-            existing["amount_in"] += amount_base_lamports
-            existing["amount_out"] += out_amount_raw
-            existing["sol_in"] += amount_base_sol
-            existing["tokens_in"] += tokens_ui
+            if existing:
+                existing["amount_in"] += amount_base_lamports
+                existing["amount_out"] += out_amount_raw
+                existing["sol_in"] += amount_base_sol
+                existing["tokens_in"] += tokens_ui
 
-            existing["timestamp"] = min(
-                existing.get("timestamp", int(time.time())),
-                int(time.time())
-            )
+                existing["timestamp"] = min(
+                    existing.get("timestamp", int(time.time())),
+                    int(time.time())
+                )
 
-            new_positions = [p for p in positions if p.get("mint") != mint]
-            new_positions.append(existing)
-            save_open_positions(new_positions)
+                new_positions = [p for p in positions if p.get("mint") != mint]
+                new_positions.append(existing)
+                save_open_positions(new_positions)
 
-            print(f"[Bot C] Aggregated BUY for {symbol}: now holding {existing['tokens_in']} tokens")
+                print(f"[Bot C] Aggregated BUY for {symbol}: now holding {existing['tokens_in']} tokens")
 
-        else:
-            position = build_position_record(
-                symbol=symbol,
-                mint=mint,
-                amount_in_lamports=amount_base_lamports,
-                amount_out_raw=out_amount_raw,
-                decimals=decimals,
-                sig=sig,
-                consensus_info=consensus_info,
-                risk_score=risk_score_val,
-                risk_action=risk_action,
-            )
+            else:
+                position = build_position_record(
+                    symbol=symbol,
+                    mint=mint,
+                    amount_in_lamports=amount_base_lamports,
+                    amount_out_raw=out_amount_raw,
+                    decimals=decimals,
+                    sig=sig,
+                    consensus_info=consensus_info,
+                    risk_score=risk_score_val,
+                    risk_action=risk_action,
+                )
 
-            # Attach diff snapshot
-            position["diff_snapshot"] = diff_snapshot
+                # Attach diff snapshot
+                position["diff_snapshot"] = diff_snapshot
+                position["sol_delta_lamports"] = sol_delta_lamports
+                tokens_ui_rec = position.get("tokens_in") or 0
+                position["entry_price"] = (amount_base_sol / tokens_ui_rec) if tokens_ui_rec > 0 else None
+                position["entry_ts"] = position["timestamp"]
 
-            positions.append(position)
-            save_open_positions(positions)
+                positions.append(position)
+                save_open_positions(positions)
 
-            print(f"[Bot C] New position recorded for {symbol}")
+                print(f"[Bot C] New position recorded for {symbol}")
 
         time.sleep(0.2)
 

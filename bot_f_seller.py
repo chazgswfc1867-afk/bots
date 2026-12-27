@@ -262,6 +262,136 @@ def save_open_positions(positions: List[Dict[str, Any]]):
     if positions:
         r.rpush(POSITIONS_KEY, *[json.dumps(p) for p in positions])
 
+# ---------------------------------------------------------
+# Cross-process lock for QUEUE_POSITIONS.
+# Bot C and Bot F both rewrite the whole QUEUE_POSITIONS list
+# (delete + rpush). Without a lock, overlapping writes can drop a
+# newly bought position or resurrect a sold one.
+# ---------------------------------------------------------
+POSITIONS_LOCK_KEY = "LOCK_QUEUE_POSITIONS"
+
+class positions_lock:
+    def __init__(self, timeout=20.0, ttl_ms=30000):
+        self.timeout = timeout
+        self.ttl_ms = ttl_ms
+        self.token = uuid.uuid4().hex
+
+    def __enter__(self):
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                if r.set(POSITIONS_LOCK_KEY, self.token, nx=True, px=self.ttl_ms):
+                    return self
+            except Exception as e:
+                print(f"[positions_lock] Redis error: {e}")
+            if time.time() > deadline:
+                # Proceed rather than lose a fill/sell record; log loudly.
+                print("[positions_lock] WARNING: timed out waiting for QUEUE_POSITIONS lock; proceeding unlocked")
+                self.token = None
+                return self
+            time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        if self.token is None:
+            return False
+        try:
+            if r.get(POSITIONS_LOCK_KEY) == self.token:
+                r.delete(POSITIONS_LOCK_KEY)
+        except Exception as e:
+            print(f"[positions_lock] release error: {e}")
+        return False
+
+
+def confirm_tx_ok(sig: str, attempts: int = 8, delay: float = 1.5):
+    """
+    Confirm a sent transaction.
+    Returns True (landed, no error), False (landed with error), or None (unknown).
+    Uses RPC getSignatureStatuses first, then the Helius confirm helper.
+    """
+    try:
+        sig_obj = Signature.from_string(sig)
+    except Exception:
+        sig_obj = sig
+    for _ in range(attempts):
+        try:
+            resp = sol_client.get_signature_statuses([str(sig)], search_transaction_history=True)
+            val = resp.value[0] if getattr(resp, "value", None) else None
+            if val is not None:
+                if val.err is not None:
+                    return False
+                status = str(getattr(val, "confirmation_status", "") or "").lower()
+                if "confirmed" in status or "finalized" in status:
+                    return True
+        except Exception as e:
+            print(f"[confirm] RPC status check failed: {e}")
+        try:
+            if confirm_tx_landed(sig):
+                return True
+        except Exception:
+            pass
+        time.sleep(delay)
+    return None
+
+
+def fetch_tx_json(sig: str, attempts: int = 6, delay: float = 1.5):
+    """Fetch a confirmed transaction as jsonParsed JSON via RPC (supports v0/v1 txs)."""
+    for _ in range(attempts):
+        try:
+            resp = requests.post(
+                RPC_URL,
+                json={
+                    "jsonrpc": "2.0", "id": 1, "method": "getTransaction",
+                    "params": [sig, {"encoding": "jsonParsed", "commitment": "confirmed",
+                                     "maxSupportedTransactionVersion": 1}],
+                },
+                timeout=10,
+            )
+            res = resp.json().get("result")
+            if res:
+                return res
+        except Exception as e:
+            print(f"[tx] getTransaction failed: {e}")
+        time.sleep(delay)
+    return None
+
+
+def wallet_sol_delta(tx_json, owner_str):
+    """Lamport change of the wallet in this transaction (includes fees/rent)."""
+    try:
+        keys = tx_json["transaction"]["message"]["accountKeys"]
+        idx = None
+        for i, k in enumerate(keys):
+            pk = k.get("pubkey") if isinstance(k, dict) else k
+            if pk == owner_str:
+                idx = i
+                break
+        if idx is None:
+            return None
+        meta = tx_json["meta"]
+        return int(meta["postBalances"][idx]) - int(meta["preBalances"][idx])
+    except Exception:
+        return None
+
+
+def wallet_token_delta_raw(tx_json, mint, owner_str):
+    """Raw token balance change for (mint, owner) in this transaction, plus decimals."""
+    try:
+        meta = tx_json["meta"]
+        pre = 0
+        post = 0
+        decimals = None
+        for b in meta.get("preTokenBalances") or []:
+            if b.get("mint") == mint and b.get("owner") == owner_str:
+                pre += int(b["uiTokenAmount"]["amount"])
+                decimals = int(b["uiTokenAmount"]["decimals"])
+        for b in meta.get("postTokenBalances") or []:
+            if b.get("mint") == mint and b.get("owner") == owner_str:
+                post += int(b["uiTokenAmount"]["amount"])
+                decimals = int(b["uiTokenAmount"]["decimals"])
+        return post - pre, decimals
+    except Exception:
+        return None, None
+
 
 def find_position_for_mint(positions: List[Dict[str, Any]], mint: str) -> Dict[str, Any] | None:
     for p in positions:
@@ -361,6 +491,7 @@ def run_seller():
         if not pos:
             print(f"[Bot F] No open position found for {symbol} ({mint}), skipping")
             continue
+        pos = dict(pos)
 
 
         current_amount = int(pos.get("amount_out") or pos.get("amount_in") or 0)
@@ -491,11 +622,24 @@ def run_seller():
             print(f"[Bot F] ❌ Sell FAILED for {symbol} — no signature returned & not updating position")
             continue
 
-        time.sleep(5)
+        time.sleep(3)
 
-        if not confirm_tx_landed(sig):
-            print(f"[Bot F] ❌ Sell FAILED on-chain — not updating position")
+        confirmed = confirm_tx_ok(sig)
+        if confirmed is None:
+            after_raw = get_token_balance_raw_safe(mint, str(OWNER_PUBKEY))
+            if after_raw < onchain_raw:
+                print(f"[Bot F] ⚠️ Sell status unknown for tx {sig}, but token balance dropped "
+                      f"{onchain_raw} -> {after_raw} — treating as executed")
+                confirmed = True
+        if confirmed is not True:
+            state = "FAILED on-chain" if confirmed is False else "NOT confirmed (status unknown)"
+            print(f"[Bot F] ❌ Sell {state} — tx {sig} — not updating position")
             continue
+
+        sell_tx_json = fetch_tx_json(sig)
+        sell_sol_delta = wallet_sol_delta(sell_tx_json, str(OWNER_PUBKEY)) if sell_tx_json else None
+        if sell_sol_delta is not None:
+            print(f"[Bot F] Wallet SOL change for sell tx: {sell_sol_delta / 1e9:.9f} SOL (incl. fees/rent)")
 
 
         print(f"[Bot F] ✅ Sell executed for {symbol} — tx sig: {sig} & confirmed on-chain — updating position")
@@ -507,27 +651,34 @@ def run_seller():
             f"price={price} | amount_sold={amount_to_sell} | action={action}"
         )
 
-        # ----------------------------------------------------
-        # FULL_EXIT → always close the position
-        # ----------------------------------------------------
-        if action == "FULL_EXIT":
-            positions = [p for p in positions if p.get("mint") != mint]
-            print(f"[Bot F] Position closed for {symbol} ({mint}) ✅ Sell confirmed on-chain")
-        else:
-            # PARTIAL_EXIT → update remaining based on on-chain balance
-            remaining = onchain_raw - amount_to_sell
-            if remaining <= 0:
-                positions = [p for p in positions if p.get("mint") != mint]
-                print(f"[Bot F] Position closed for {symbol} ({mint})")
-            else:
-                pos["amount_out"] = remaining
-                for i, p in enumerate(positions):
-                    if p.get("mint") == mint:
-                        positions[i] = pos
-                        break
-                print(f"[Bot F] Position reduced for {symbol} ({mint}) → remaining: {remaining}")
+        # Re-read positions under the lock so a concurrent Bot C write is not lost.
+        with positions_lock():
+            positions = load_open_positions()
+            fresh = find_position_for_mint(positions, mint)
+            if fresh is not None:
+                pos = fresh
 
-        save_open_positions(positions)
+            # ----------------------------------------------------
+            # FULL_EXIT → always close the position
+            # ----------------------------------------------------
+            if action == "FULL_EXIT":
+                positions = [p for p in positions if p.get("mint") != mint]
+                print(f"[Bot F] Position closed for {symbol} ({mint}) ✅ Sell confirmed on-chain")
+            else:
+                # PARTIAL_EXIT → update remaining based on on-chain balance
+                remaining = onchain_raw - amount_to_sell
+                if remaining <= 0:
+                    positions = [p for p in positions if p.get("mint") != mint]
+                    print(f"[Bot F] Position closed for {symbol} ({mint})")
+                else:
+                    pos["amount_out"] = remaining
+                    for i, p in enumerate(positions):
+                        if p.get("mint") == mint:
+                            positions[i] = pos
+                            break
+                    print(f"[Bot F] Position reduced for {symbol} ({mint}) → remaining: {remaining}")
+
+            save_open_positions(positions)
         time.sleep(0.2)
 
 
