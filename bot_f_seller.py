@@ -491,6 +491,48 @@ def find_position_for_mint(positions: List[Dict[str, Any]], mint: str) -> Dict[s
     return None
 
 
+def remove_position_locked(mint: str) -> bool:
+    """
+    Remove the position for mint from QUEUE_POSITIONS under the cross-process
+    positions lock (re-reading the list inside the lock so a concurrent Bot C
+    write is not lost). This is the same locked removal a normal FULL_EXIT uses.
+    Returns True if an entry for the mint was present and removed.
+    """
+    with positions_lock():
+        positions = load_open_positions()
+        kept = [p for p in positions if p.get("mint") != mint]
+        removed = len(kept) != len(positions)
+        if removed:
+            save_open_positions(kept)
+    return removed
+
+
+def cleanup_zero_balance_position(mint: str, symbol: str, action: str, context: str) -> bool:
+    """
+    If the on-chain token balance for mint is GENUINELY 0 (the RPC lookup
+    succeeded), remove the stale position from QUEUE_POSITIONS.
+    An RPC error / failed lookup is never treated as a 0 balance.
+    Returns True only when the balance was confirmed 0 (position cleaned up).
+    """
+    bal, ok = get_token_balance_checked(mint, str(OWNER_PUBKEY))
+    if not ok:
+        print(f"[Bot F] ⚠️ Could not verify on-chain balance for {symbol} ({context}) — RPC error; not treating as 0")
+        return False
+    if bal > 0:
+        return False
+    removed = remove_position_locked(mint)
+    print(
+        f"[Bot F] 🧹 On-chain token balance for {symbol} ({mint}) is already 0 ({context}) — "
+        f"sell already landed on-chain or tokens already gone; stale position "
+        f"{'removed from' if removed else 'not present in'} {POSITIONS_KEY} (action={action})"
+    )
+    logger.info(
+        f"[SELL_ZERO_BALANCE_CLEANUP] {symbol} | mint={mint} | action={action} | context={context} | "
+        f"onchain_raw=0 | position_removed={removed}"
+    )
+    return True
+
+
 
 def get_token_balance_raw_safe(mint: str, owner: str) -> int:
     """
@@ -602,13 +644,28 @@ def run_seller():
         # ----------------------------------------------------
         # On-chain balance detection (RPC first, Helius fallback)
         # ----------------------------------------------------
-        onchain_raw = get_token_balance_raw_safe(mint, wallet_address)
+        onchain_raw, onchain_ok = get_token_balance_checked(mint, str(OWNER_PUBKEY))
+
+        if not onchain_ok:
+            print(f"[Bot F] ⚠️ Could not read on-chain balance for {symbol} (RPC error) — cannot sell now. Keeping position open.")
+            logger.warning(
+                f"[SELL_ABORT_BALANCE_RPC_ERROR] {symbol} | mint={mint} | "
+                f"recorded_raw={current_amount} | action={action}"
+            )
+            continue
 
         if onchain_raw <= 0:
-            print(f"[Bot F] ❌ On-chain balance is zero for {symbol} — cannot sell. Keeping position open.")
-            logger.warning(
-                f"[SELL_ABORT_NO_BALANCE] {symbol} | mint={mint} | "
-                f"recorded_raw={current_amount} | onchain_raw=0"
+            # Genuine zero balance (lookup succeeded): the tokens are already gone
+            # (e.g. an earlier sell landed). Remove the stale position instead of
+            # leaving a dead entry in QUEUE_POSITIONS.
+            removed = remove_position_locked(mint)
+            print(
+                f"[Bot F] 🧹 On-chain token balance is already 0 for {symbol} ({mint}) — cannot sell; "
+                f"stale position {'removed from' if removed else 'not present in'} {POSITIONS_KEY} (action={action})"
+            )
+            logger.info(
+                f"[SELL_ZERO_BALANCE_CLEANUP] {symbol} | mint={mint} | action={action} | context=initial_check | "
+                f"recorded_raw={current_amount} | onchain_raw=0 | position_removed={removed}"
             )
             continue
 
@@ -659,6 +716,7 @@ def run_seller():
         sold = False
         sold_sig = None
         already_gone = False     # balance confirmed 0 after a submitted tx (late landing)
+        zero_cleaned = False     # position already removed because on-chain balance was confirmed 0
         last_error = None
         balance_before = onchain_raw
 
@@ -701,8 +759,15 @@ def run_seller():
                         sold = True
                         sold_sig = submitted_sigs[-1]
                     else:
-                        last_error = "on-chain balance is 0 and no sell tx was submitted"
-                        print(f"[Bot F] ⚠️ On-chain balance for {symbol} is 0 but no sell tx was submitted — keeping position")
+                        # No signature was recorded, but the balance is genuinely 0:
+                        # an earlier attempt landed anyway (or the tokens are gone).
+                        print(
+                            f"[Bot F] ✅ On-chain balance for {symbol} is now 0 before retry "
+                            f"(no signature was recorded for the earlier attempt) — treating the position as already sold"
+                        )
+                        already_gone = True
+                        sold = True
+                        sold_sig = None
                     break
 
                 if action == "PARTIAL_EXIT" and submitted_sigs and bal_now < balance_before:
@@ -789,6 +854,14 @@ def run_seller():
             if not sig:
                 last_error = "send failed / no signature returned"
                 print(f"[Bot F] ❌ Sell FAILED for {symbol} (attempt {attempt_no}) — no signature returned & not updating position")
+                # The tx may still have landed despite no signature being returned.
+                # Only a successful lookup showing a genuine 0 balance counts.
+                if cleanup_zero_balance_position(mint, symbol, action, f"after attempt {attempt_no}: no signature returned"):
+                    already_gone = True
+                    sold = True
+                    sold_sig = submitted_sigs[-1] if submitted_sigs else None
+                    zero_cleaned = True
+                    break
                 continue
 
             submitted_sigs.append(sig)
@@ -805,6 +878,12 @@ def run_seller():
                 state = "FAILED on-chain" if confirmed is False else "NOT confirmed (status unknown)"
                 last_error = f"tx {sig} {state}"
                 print(f"[Bot F] ❌ Sell {state} — tx {sig} (attempt {attempt_no}) — not updating position")
+                if cleanup_zero_balance_position(mint, symbol, action, f"after attempt {attempt_no}: tx {state}"):
+                    already_gone = True
+                    sold = True
+                    sold_sig = sig
+                    zero_cleaned = True
+                    break
                 continue
 
             sold = True
@@ -812,7 +891,16 @@ def run_seller():
             break
 
         if not sold:
-            # Retry limit exhausted (or balance vanished without a submitted tx):
+            # Before giving up: if the on-chain balance is genuinely 0, the tokens
+            # are gone — remove the stale position instead of keeping it.
+            if cleanup_zero_balance_position(mint, symbol, action, "after final attempt, before giving up"):
+                already_gone = True
+                sold = True
+                sold_sig = submitted_sigs[-1] if submitted_sigs else None
+                zero_cleaned = True
+
+        if not sold:
+            # Retry limit exhausted and tokens still held (or balance unreadable):
             # keep the position and say so loudly.
             held_raw, held_ok = get_token_balance_checked(mint, str(OWNER_PUBKEY))
             held_txt = str(held_raw) if held_ok else "unknown (RPC error)"
@@ -847,6 +935,21 @@ def run_seller():
                 f"price={price} | amount_sold={amount_to_sell} | action={action}"
             )
 
+        if zero_cleaned:
+            # Position was already removed from QUEUE_POSITIONS by the zero-balance cleanup.
+            print(f"[Bot F] Position closed for {symbol} ({mint}) ✅ On-chain balance 0 — stale entry already removed")
+            time.sleep(0.2)
+            continue
+
+        if action == "FULL_EXIT" or already_gone:
+            # ----------------------------------------------------
+            # FULL_EXIT → always close the position (locked removal)
+            # ----------------------------------------------------
+            remove_position_locked(mint)
+            print(f"[Bot F] Position closed for {symbol} ({mint}) ✅ Sell confirmed on-chain")
+            time.sleep(0.2)
+            continue
+
         # Re-read positions under the lock so a concurrent Bot C write is not lost.
         with positions_lock():
             positions = load_open_positions()
@@ -854,28 +957,21 @@ def run_seller():
             if fresh is not None:
                 pos = fresh
 
-            # ----------------------------------------------------
-            # FULL_EXIT → always close the position
-            # ----------------------------------------------------
-            if action == "FULL_EXIT" or already_gone:
+            # PARTIAL_EXIT → update remaining based on on-chain balance
+            remaining = onchain_raw - amount_to_sell
+            post_raw, post_ok = get_token_balance_checked(mint, str(OWNER_PUBKEY))
+            if post_ok:
+                remaining = post_raw
+            if remaining <= 0:
                 positions = [p for p in positions if p.get("mint") != mint]
-                print(f"[Bot F] Position closed for {symbol} ({mint}) ✅ Sell confirmed on-chain")
+                print(f"[Bot F] Position closed for {symbol} ({mint})")
             else:
-                # PARTIAL_EXIT → update remaining based on on-chain balance
-                remaining = onchain_raw - amount_to_sell
-                post_raw, post_ok = get_token_balance_checked(mint, str(OWNER_PUBKEY))
-                if post_ok:
-                    remaining = post_raw
-                if remaining <= 0:
-                    positions = [p for p in positions if p.get("mint") != mint]
-                    print(f"[Bot F] Position closed for {symbol} ({mint})")
-                else:
-                    pos["amount_out"] = remaining
-                    for i, p in enumerate(positions):
-                        if p.get("mint") == mint:
-                            positions[i] = pos
-                            break
-                    print(f"[Bot F] Position reduced for {symbol} ({mint}) → remaining: {remaining}")
+                pos["amount_out"] = remaining
+                for i, p in enumerate(positions):
+                    if p.get("mint") == mint:
+                        positions[i] = pos
+                        break
+                print(f"[Bot F] Position reduced for {symbol} ({mint}) → remaining: {remaining}")
 
             save_open_positions(positions)
         time.sleep(0.2)
