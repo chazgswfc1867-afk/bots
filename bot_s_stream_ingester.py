@@ -10,6 +10,7 @@ import certifi
 from datetime import datetime, timezone
 from collections import deque
 from dotenv import load_dotenv
+from shared.tick_stream import append_ticks, check_tick_stream
 
 ssl_context = ssl.create_default_context(cafile=certifi.where())
 
@@ -61,7 +62,7 @@ MAX_NO_PUMP_SAMPLES = 8
 active_tokens_cache: set = set()
 ACTIVE_TOKENS_REFRESH_SEC = 1.5
 
-# --- Async Redis writer queue (batched, non-blocking rpush) ---
+# --- Async Redis writer queue (batched, non-blocking capped XADD) ---
 tick_write_queue: asyncio.Queue = asyncio.Queue()
 
 # --- Decoupled WebSocket frame queue ---
@@ -121,7 +122,7 @@ async def redis_writer_loop():
                 break
         await asyncio.to_thread(_archive_ticks, batch)
         try:
-            await asyncio.to_thread(r.rpush, STREAM_TICKS, *batch)
+            await asyncio.to_thread(append_ticks, r, batch)
             queue_stats["ticks_written"] += len(batch)
         except Exception as e:
             queue_stats["write_errors"] += 1
@@ -886,7 +887,7 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
 # its 12-slot cap). They are tracked in the HELIUS_LAUNCH_TOKENS hash and TOKEN_METADATA:{mint}.
 HELIUS_LAUNCH_TOKENS = "HELIUS_LAUNCH_TOKENS"   # Redis HASH mint -> JSON record
 HELIUS_LAUNCH_EVENTS = "HELIUS_LAUNCH_EVENTS"   # Redis LIST of launch / lane-exit events
-HELIUS_LAUNCH_EVENTS_MAX = 4000   # gb57 produced ~1,630 events in 30 min
+HELIUS_LAUNCH_EVENTS_MAX = 1000   # diagnostic-only launch / lane-exit events
 LAUNCH_LANE_MAX_MINTS = 150         # concurrent fast-lane mints (gb57: 60 filled constantly; ~48 launches/min)
 LAUNCH_LANE_QUIET_AFTER_SEC = 60    # quiet check age (since detection)
 LAUNCH_LANE_MIN_TICKS = 4           # quiet if ticks < 4 AND sol volume < 1.5 (same as Bot D)
@@ -1462,6 +1463,11 @@ async def print_stats_loop():
 async def run_stream_ingester():
     print("[Bot S] Stream ingester starting (no pump suffix filter + v1 + sampler + dedupe + cached ACTIVE_TOKENS + decoupled reader)...")
     print(f"[Bot S] Connecting to Helius WS: {redact_url(HELIUS_WS_URL)}")
+
+    try:
+        await asyncio.to_thread(check_tick_stream, r, "Bot S")
+    except Exception as e:
+        print(f"[Bot S] STREAM_TICKS startup check error: {e}")
 
     # Warm the ACTIVE_TOKENS cache before subscribing
     try:

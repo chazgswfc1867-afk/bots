@@ -6,6 +6,7 @@ import time
 import redis
 from collections import deque
 from dotenv import load_dotenv
+from shared.tick_stream import TickStreamReader
 
 load_dotenv()
 
@@ -47,8 +48,8 @@ THIN_BOOK_IMPACT_THRESHOLD = 15.0
 LAUNCH_FILTER_MAX_AGE_SEC = 60
 LAUNCH_FILTER_MAX_BUY_SOL_5S = 8.0
 LAUNCH_FILTER_BLOCKED = "LAUNCH_FILTER_BLOCKED"
-LAUNCH_FILTER_BLOCKED_MAX = 2000
-STREAM_DIFF_TICKS_MAX = 3000   # Bot C reads only the last 200 diff snapshots
+LAUNCH_FILTER_BLOCKED_MAX = 1000
+STREAM_DIFF_TICKS_MAX = 2000   # Bot C reads only the last 200 diff snapshots
 TOKEN_METADATA_PREFIX = "TOKEN_METADATA:"
 _created_cache: dict[str, float | None] = {}
 
@@ -514,17 +515,15 @@ def run_diff_metric_engine():
     print(f"[Bot X] Connecting to Redis at {YOUR_HOST}:{YOUR_PORT}")
 
     mint_states: dict[str, DiffMetricState] = {}
-    idx = 0
+    tick_cursor = TickStreamReader("Bot X")  # start at 0-0, like the previous index 0
 
     while True:
         try:
-            length = r.llen(STREAM_TICKS)
-            if idx >= length:
+            found, raw = tick_cursor.read_one(r)
+            if not found:
                 time.sleep(0.05)
                 continue
 
-            raw = r.lindex(STREAM_TICKS, idx)
-            idx += 1
             if not raw:
                 continue
 

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from collections import deque
 import redis
 from dotenv import load_dotenv
+from shared.tick_stream import TickStreamReader
 
 load_dotenv()
 
@@ -283,7 +284,7 @@ def run_exit_watchdog():
     exit_states: dict[str, ExitMetricState] = {}
     exiting_mints: set[str] = set()          # ← NEW: mints we have already sent FULL_EXIT for
     last_signal_ts: dict[str, int] = {}      # ← NEW: simple per-mint cooldown
-    tick_idx = 0
+    tick_cursor = TickStreamReader("Bot E")  # start at 0-0, like the previous index 0
 
 
     while True:
@@ -323,10 +324,7 @@ def run_exit_watchdog():
                 print(f"[Bot E] Tracking new position → {mint}")
 
             # Process new ticks
-            length = r.llen(STREAM_TICKS)
-            while tick_idx < length:
-                raw = r.lindex(STREAM_TICKS, tick_idx)
-                tick_idx += 1
+            for raw in tick_cursor.iter_available(r):
                 if not raw:
                     continue
 

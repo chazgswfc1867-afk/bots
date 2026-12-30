@@ -4,6 +4,7 @@ import time
 import redis
 from collections import deque, defaultdict
 from dotenv import load_dotenv
+from shared.tick_stream import TickStreamReader
 
 load_dotenv()
 
@@ -14,7 +15,7 @@ YOUR_PASSWORD = os.getenv("YOUR_PASSWORD")
 STREAM_TICKS = "STREAM_TICKS"
 STREAM_WALLET_VELOCITY = "STREAM_WALLET_VELOCITY"
 # Bot X only reads the newest ~40 entries (LRANGE -lookback -1), so keeping the tail is safe.
-STREAM_WALLET_VELOCITY_MAX = 2000
+STREAM_WALLET_VELOCITY_MAX = 1500
 
 r = redis.Redis(
     host=YOUR_HOST,
@@ -141,17 +142,15 @@ def run_wallet_velocity_engine():
     print(f"[Bot W] Connecting to Redis at {YOUR_HOST}:{YOUR_PORT}")
 
     mint_states: dict[str, WalletVelocityState] = {}
-    idx = 0  # index into STREAM_TICKS
+    tick_cursor = TickStreamReader("Bot W")  # start at 0-0, like the previous index 0
 
     while True:
         try:
-            length = r.llen(STREAM_TICKS)
-            if idx >= length:
+            found, raw = tick_cursor.read_one(r)
+            if not found:
                 time.sleep(0.1)
                 continue
 
-            raw = r.lindex(STREAM_TICKS, idx)
-            idx += 1
 
             if not raw:
                 continue

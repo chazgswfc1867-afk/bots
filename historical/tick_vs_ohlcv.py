@@ -307,9 +307,28 @@ def connect_redis():
     )
 
 
-def load_stream_ticks(r):
+def load_stream_ticks(r, archive=None):
     ticks, lps, bad = [], [], 0
-    for raw in r.lrange(STREAM_TICKS, 0, -1):
+    if archive:
+        # Full Bot S JSONL archive; Redis retains only the most recent ticks.
+        with open(archive, "r") as f:
+            raw_items = [line.rstrip("\n") for line in f if line.strip()]
+    else:
+        kind = r.type(STREAM_TICKS)
+        if isinstance(kind, bytes):
+            kind = kind.decode()
+        if kind == "stream":
+            raw_items = []
+            for _, fields in r.xrange(STREAM_TICKS, min="-", max="+"):
+                raw = fields.get("data", fields.get(b"data"))
+                if raw is None:
+                    raise RuntimeError(f"{STREAM_TICKS} contains an entry without a data field")
+                raw_items.append(raw.decode() if isinstance(raw, bytes) else raw)
+        elif kind in ("list", "none"):
+            raw_items = r.lrange(STREAM_TICKS, 0, -1)  # legacy list compatibility
+        else:
+            raise RuntimeError(f"ERROR: {STREAM_TICKS} has unexpected Redis type '{kind}'")
+    for raw in raw_items:
         try:
             t = json.loads(raw)
         except Exception:
@@ -811,6 +830,8 @@ def main():
     ap.add_argument("--show-missed", type=int, default=8, help="max missed Birdeye trades to list per mint")
     ap.add_argument("--bot-s-log", default=None, help="Bot S log (pipe-pane) to locate WS reconnect intervals")
     ap.add_argument("--json-out", default=None, help="write full results as JSON to this path")
+    ap.add_argument("--tick-archive", default=None,
+                    help="read full tick history from a Bot S JSONL archive instead of retained Redis ticks")
     args = ap.parse_args()
 
     start, end = parse_time(args.start), parse_time(args.end)
@@ -818,7 +839,7 @@ def main():
         raise SystemExit("--end must be after --start")
 
     r = connect_redis()
-    all_ticks, lps, bad = load_stream_ticks(r)
+    all_ticks, lps, bad = load_stream_ticks(r, archive=args.tick_archive)
     global_notes = [f"STREAM_TICKS: {len(all_ticks)} swap ticks, {len(lps)} lp_events, {bad} unparsable"]
 
     mints = []

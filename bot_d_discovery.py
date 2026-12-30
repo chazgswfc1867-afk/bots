@@ -4,6 +4,7 @@ import redis
 import requests
 import os
 from dotenv import load_dotenv
+from shared.tick_stream import TickStreamReader
 from datetime import datetime, timezone
 
 load_dotenv()
@@ -18,7 +19,7 @@ YOUR_PASSWORD = os.getenv("YOUR_PASSWORD")
 
 ACTIVE_TOKENS = "ACTIVE_TOKENS"
 STREAM_DISCOVERY = "STREAM_DISCOVERY"
-STREAM_TICKS = "STREAM_TICKS"          # Redis LIST (Bot S rpush; Bot X / Bot W read by index)
+STREAM_TICKS = "STREAM_TICKS"          # Capped Redis STREAM (Bot S xadd; readers use independent stream IDs)
 DISCARDED_MINTS = "DISCARDED_MINTS"    # Redis SET of mints removed from ACTIVE_TOKENS
 
 MAX_AGE_SECONDS = 15 * 60  # 15 minutes
@@ -31,7 +32,7 @@ EARLY_DISCARD_MIN_SOL_VOLUME = 1.5     # less than this total SOL volume -> quie
 EARLY_DISCARD_CHECK_INTERVAL = 30      # run early-discard check every 30 seconds
 TOKEN_METADATA_TTL_SEC = 3600          # TOKEN_METADATA:{mint} expires 1h after last write
 DISCARDED_MINTS_TTL_SEC = 3600         # refreshed whenever a mint is discarded
-STREAM_DISCOVERY_MAX = 2000            # cap discovery event list (write-only log)
+STREAM_DISCOVERY_MAX = 500            # cap discovery event list (write-only log)
 
 r = redis.Redis(
     host=YOUR_HOST,
@@ -46,26 +47,19 @@ r = redis.Redis(
 # ---------------------------------------
 mint_stats = {}        # mint -> {"added_at": int, "ticks": int, "sol_volume": float}
 discarded_mints = set()  # in-memory mirror of DISCARDED_MINTS
-tick_cursor = 0        # next STREAM_TICKS list index to read (non-destructive)
+tick_cursor = TickStreamReader("Bot D")  # independent cursor; starts at 0-0
 
 
 def ingest_new_ticks():
     """
-    Read new STREAM_TICKS entries non-destructively with LRANGE from a tracked
-    list index. Bot X and Bot W read the same list by their own indices, so this
+    Read new STREAM_TICKS entries non-destructively with XREAD from a tracked
+    stream ID. Other bots read the same stream with their own IDs, so this
     never removes or alters anything they consume.
     """
-    global tick_cursor
     try:
-        length = r.llen(STREAM_TICKS)
-        if length < tick_cursor:
-            # list was reset (e.g. Redis flush) -> restart cursor
-            tick_cursor = 0
-        if length <= tick_cursor:
+        items = tick_cursor.read_all(r)
+        if not items:
             return
-
-        items = r.lrange(STREAM_TICKS, tick_cursor, length - 1)
-        tick_cursor += len(items)
 
         for raw in items:
             try:
