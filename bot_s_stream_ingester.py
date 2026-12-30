@@ -566,9 +566,139 @@ def pump_curve_transfer_amounts(tx: dict, meta: dict, mint: str):
         return None
 
 
+def pump_pool_trade_amounts(tx: dict, meta: dict, mint: str):
+    """Read Pump.fun trade events and pair Pump AMM pool vault transfers."""
+    try:
+        import base64
+        import math
+        import struct
+
+        keys = _all_account_keys(tx, meta)
+        acct_map = _token_account_map(tx, meta)
+        decimals = {d for (_o, m, d) in acct_map.values() if m == mint and d is not None}
+        legs = []
+
+        if PUMP_BONDING_CURVE_PROGRAM in keys and len(decimals) == 1:
+            dec = int(next(iter(decimals)))
+            alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+            event_tag = bytes.fromhex("bddb7fd34ee661ee")
+            cpi_tag = bytes.fromhex("e445a52e51cb9a1d") + event_tag
+            events = []
+            # Inner self-CPI events remain available when transaction logs are truncated.
+            for g in meta.get("innerInstructions") or []:
+                for ix in g.get("instructions") or []:
+                    if not isinstance(ix, dict) or ix.get("programId") != PUMP_BONDING_CURVE_PROGRAM:
+                        continue
+                    encoded = ix.get("data")
+                    if len(ix.get("accounts") or []) != 1 or not isinstance(encoded, str):
+                        continue
+                    n = 0
+                    for ch in encoded:
+                        n = n * 58 + alphabet.index(ch)
+                    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+                    if raw[:16] == cpi_tag:
+                        events.append(raw[8:])
+
+            if not events:
+                stack = []
+                truncated = False
+                for line in meta.get("logMessages") or []:
+                    parts = line.split(" ", 3)
+                    if len(parts) >= 3 and parts[0] == "Program":
+                        if parts[2] == "invoke":
+                            stack.append(parts[1])
+                            continue
+                        if parts[2] in ("success", "failed"):
+                            if stack:
+                                stack.pop()
+                            continue
+                    if "Log truncated" in line:
+                        truncated = True
+                    if line.startswith("Program data: ") and stack and stack[-1] == PUMP_BONDING_CURVE_PROGRAM:
+                        raw = base64.b64decode(line[len("Program data: "):])
+                        if raw[:8] == event_tag:
+                            events.append(raw)
+                if truncated:
+                    events = []
+
+            n = 0
+            for ch in mint:
+                n = n * 58 + alphabet.index(ch)
+            mint_bytes = b"\0" * (len(mint) - len(mint.lstrip("1"))) + (n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b"")
+            for raw in events:
+                if len(raw) < 57 or raw[56] not in (0, 1):
+                    return None
+                if raw[8:40] != mint_bytes:
+                    continue
+                sol_raw, tok_raw = struct.unpack_from("<QQ", raw, 40)
+                sol, tok = sol_raw / 1e9, tok_raw / (10 ** dec)
+                if sol > 0 and tok > 0:
+                    sign = 1 if raw[56] else -1
+                    legs.append((sign * tok, -sign * sol))
+
+        if PUMP_AMM_PROGRAM in keys:
+            transfers = _parsed_token_transfers(tx, meta, acct_map)
+            msg = tx.get("transaction", {}).get("message", {}) or {}
+            groups = {}
+            for g in meta.get("innerInstructions") or []:
+                groups[g.get("index")] = g.get("instructions") or []
+            outer_instructions = list(enumerate(msg.get("instructions") or []))
+            for outer, top in outer_instructions:
+                instructions = [top] + list(groups.get(outer, []))
+                pools = {}
+                for ix in instructions:
+                    if not isinstance(ix, dict) or ix.get("programId") != PUMP_AMM_PROGRAM:
+                        continue
+                    a = ix.get("accounts") or []
+                    if len(a) < 9:
+                        continue
+                    pool = a[0]
+                    if a[3] == mint and a[4] == WSOL_MINT:
+                        base_vault, sol_vault = a[7], a[8]
+                    elif a[3] == WSOL_MINT and a[4] == mint:
+                        sol_vault, base_vault = a[7], a[8]
+                    else:
+                        continue
+                    bm = acct_map.get(base_vault)
+                    sm = acct_map.get(sol_vault)
+                    if not bm or not sm or bm[:2] != (pool, mint) or sm[:2] != (pool, WSOL_MINT):
+                        continue
+                    pools[(pool, base_vault, sol_vault)] = True
+
+                for pool, base_vault, sol_vault in pools:
+                    def net(vault):
+                        return (
+                            sum(t["amt"] for t in transfers if t["outer"] == outer and t["dst"] == vault and t["src"] != vault)
+                            - sum(t["amt"] for t in transfers if t["outer"] == outer and t["src"] == vault and t["dst"] != vault)
+                        )
+                    base_net, sol_net = net(base_vault), net(sol_vault)
+                    if (base_net < 0 < sol_net) or (sol_net < 0 < base_net):
+                        legs.append((-base_net, -sol_net))
+
+        if not legs:
+            return None
+        buy_sol = sum(-s for t, s in legs if s < 0)
+        sell_sol = sum(s for t, s in legs if s > 0)
+        total_sol = buy_sol + sell_sol
+        total_tok = sum(abs(t) for t, s in legs)
+        if not (math.isfinite(total_sol) and math.isfinite(total_tok)):
+            return None
+        if total_tok <= 0 or total_sol < MIN_SOL_THRESHOLD or total_sol > LP_SOL_THRESHOLD:
+            return None
+        if buy_sol >= sell_sol:
+            return total_tok, -total_sol
+        return -total_tok, total_sol
+    except Exception:
+        return None
+
+
+_normalize_in_extra = False
+
+
 def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
+    global _normalize_in_extra
     signature = event.get("signature")
-    if is_duplicate(signature):
+    if not _normalize_in_extra and is_duplicate(signature):
         return None, "duplicate_sig"
 
     tx = event.get("transaction", {})
@@ -600,6 +730,41 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
         if d["mint"] in active_tokens_cache:
             delta_info = d
             break
+
+    # Fast lane: mints launched via Helius Pump.fun Create/CreateV2 detection.
+    lane_mints = lane_active_mints()
+    lane_delta = None
+    if lane_mints:
+        for d in deltas:
+            if d["mint"] in lane_mints and d["mint"] not in active_tokens_cache:
+                lane_delta = d
+                break
+
+    if not delta_info and lane_delta is not None:
+        delta_info = lane_delta
+        lane_delta = None
+    elif delta_info and lane_delta is not None and lane_delta["mint"] != delta_info["mint"]:
+        # The tx also trades a Birdeye-active mint: keep that tick unchanged and emit the
+        # launch mint's tick separately (re-parse with caches restricted to the launch mint).
+        if not _normalize_in_extra:
+            saved_active = active_tokens_cache
+            saved_lanes = dict(helius_launch_lanes)
+            try:
+                _normalize_in_extra = True
+                globals()["active_tokens_cache"] = set()
+                helius_launch_lanes.clear()
+                helius_launch_lanes[lane_delta["mint"]] = saved_lanes[lane_delta["mint"]]
+                extra, _extra_reason = normalize_pumpfun_swap(event)
+            finally:
+                _normalize_in_extra = False
+                globals()["active_tokens_cache"] = saved_active
+                helius_launch_lanes.clear()
+                helius_launch_lanes.update(saved_lanes)
+            if extra:
+                pending_extra_ticks.append(extra)
+                launch_stats["extra_launch_ticks"] += 1
+    elif not delta_info:
+        return None, "not_active_mint"
 
     if not delta_info:
         return None, "not_active_mint"
@@ -669,6 +834,14 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
         if ratio < 0.8 or ratio > 1.25 or (sol_amount < 0) != (curve_sol < 0):
             token_amount, sol_amount = curve_tok, curve_sol
 
+    pool_trade = pump_pool_trade_amounts(tx, meta, mint)
+    if pool_trade is not None:
+        pool_tok, pool_sol = pool_trade
+        current_price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else 0
+        ratio = current_price / (abs(pool_sol) / abs(pool_tok))
+        if ratio < 0.8 or ratio > 1.25 or (sol_amount < 0) != (pool_sol < 0):
+            token_amount, sol_amount = pool_tok, pool_sol
+
     price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else None
 
     trader = signer
@@ -690,6 +863,356 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
         "signature": signature,
     }
     return tick, None
+
+# --- Helius launch-minute fast lane (Pump.fun Create / CreateV2) ---
+# Detects Pump.fun token creation on the existing program-wide stream and admits the new
+# mint immediately, so its creation-tx initial buy and trades in the first seconds are not
+# dropped while waiting for Bot D / the ACTIVE_TOKENS cache refresh.
+# Launch mints are NEVER added to ACTIVE_TOKENS (Bot D counts SCARD ACTIVE_TOKENS against
+# its 12-slot cap). They are tracked in the HELIUS_LAUNCH_TOKENS hash and TOKEN_METADATA:{mint}.
+HELIUS_LAUNCH_TOKENS = "HELIUS_LAUNCH_TOKENS"   # Redis HASH mint -> JSON record
+HELIUS_LAUNCH_EVENTS = "HELIUS_LAUNCH_EVENTS"   # Redis LIST of launch / lane-exit events
+HELIUS_LAUNCH_EVENTS_MAX = 20000
+LAUNCH_LANE_MAX_MINTS = 60          # concurrent fast-lane mints
+LAUNCH_LANE_QUIET_AFTER_SEC = 60    # quiet check age (since detection)
+LAUNCH_LANE_MIN_TICKS = 4           # quiet if ticks < 4 AND sol volume < 1.5 (same as Bot D)
+LAUNCH_LANE_MIN_SOL_VOLUME = 1.5
+LAUNCH_LANE_MAX_AGE_SEC = 240       # graduate/expire from the lane after this age
+LAUNCH_LANE_PROTECT_SEC = 15        # when the lane is full, prefer not to evict mints younger than this
+
+PUMP_CREATE_DISCRIMINATORS = {
+    bytes([24, 30, 200, 40, 5, 28, 7, 119]): ("create", 7),      # legacy Create: creator at account 7
+    bytes([214, 144, 76, 236, 95, 139, 49, 180]): ("create_v2", 5),  # CreateV2: creator at account 5
+}
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+helius_launch_lanes: dict = {}   # mint -> lane state (only mints currently observed via the lane)
+helius_launch_seen: set = set()  # mints already detected this process (never re-admit)
+launch_redis_queue = None  # asyncio.Queue, created on first use
+launch_stats = {
+    "launches_detected": 0,
+    "lane_admitted": 0,
+    "already_birdeye_active": 0,
+    "lane_ticks": 0,
+    "lane_ticks_age_le_5s": 0,
+    "lane_ticks_age_le_10s": 0,
+    "lane_ticks_age_le_60s": 0,
+    "extra_launch_ticks": 0,
+    "quiet_dropped": 0,
+    "expired": 0,
+    "graduated_to_birdeye": 0,
+    "cap_evicted": 0,
+    "detect_errors": 0,
+    "redis_errors": 0,
+}
+pending_extra_ticks: list = []
+
+
+def _b58decode(s: str) -> bytes:
+    n = 0
+    for ch in s:
+        n = n * 58 + _B58_ALPHABET.index(ch)
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    return b"\0" * (len(s) - len(s.lstrip("1"))) + raw
+
+
+def detect_pumpfun_launches(event: dict) -> list:
+    """Return [{mint, creator, kind}] for Pump.fun Create / CreateV2 instructions in this tx."""
+    launches = []
+    try:
+        tx = event.get("transaction", {}) or {}
+        meta = tx.get("meta", {}) or {}
+        if meta.get("err") is not None:
+            return []
+        keys = _all_account_keys(tx, meta)
+        msg = tx.get("transaction", {}).get("message", {}) or {}
+        instructions = list(msg.get("instructions") or [])
+        for g in meta.get("innerInstructions") or []:
+            if isinstance(g, dict):
+                instructions.extend(g.get("instructions") or [])
+        for ix in instructions:
+            if not isinstance(ix, dict):
+                continue
+            pid = ix.get("programId")
+            if pid is None and isinstance(ix.get("programIdIndex"), int):
+                idx = ix["programIdIndex"]
+                pid = keys[idx] if 0 <= idx < len(keys) else None
+            if pid != PUMP_BONDING_CURVE_PROGRAM:
+                continue
+            data = ix.get("data")
+            if not isinstance(data, str) or not data:
+                continue
+            raw = _b58decode(data)
+            info = PUMP_CREATE_DISCRIMINATORS.get(raw[:8])
+            if info is None:
+                continue
+            kind, creator_idx = info
+            accounts = ix.get("accounts") or []
+            if not accounts:
+                continue
+
+            def acct(a):
+                if isinstance(a, int):
+                    return keys[a] if 0 <= a < len(keys) else None
+                return a if isinstance(a, str) else None
+
+            mint = acct(accounts[0])
+            if not mint or mint == WSOL_MINT:
+                continue
+            creator = acct(accounts[creator_idx]) if len(accounts) > creator_idx else None
+            if any(l["mint"] == mint for l in launches):
+                continue
+            launches.append({"mint": mint, "creator": creator, "kind": kind})
+    except Exception:
+        launch_stats["detect_errors"] += 1
+        return []
+    return launches
+
+
+def _queue_launch_redis(op: dict):
+    global launch_redis_queue
+    try:
+        if launch_redis_queue is None:
+            launch_redis_queue = asyncio.Queue()
+        launch_redis_queue.put_nowait(op)
+    except Exception:
+        launch_stats["redis_errors"] += 1
+
+
+def _lane_exit(mint: str, status: str, now: float):
+    lane = helius_launch_lanes.pop(mint, None)
+    if lane is None:
+        return
+    key = {
+        "quiet_dropped": "quiet_dropped",
+        "expired": "expired",
+        "graduated_to_birdeye": "graduated_to_birdeye",
+        "cap_evicted": "cap_evicted",
+    }[status]
+    launch_stats[key] += 1
+    age = now - lane["detected_mono"]
+    _queue_launch_redis({
+        "op": "exit",
+        "mint": mint,
+        "event": {
+            "type": "helius_launch_lane_exit",
+            "mint": mint,
+            "status": status,
+            "lane_age_s": round(age, 3),
+            "ticks": lane["ticks"],
+            "sol_volume": round(lane["sol_volume"], 9),
+            "ts": int(time.time()),
+        },
+        "record_update": {
+            "status": status,
+            "lane_exit_age_s": round(age, 3),
+            "ticks": lane["ticks"],
+            "sol_volume": round(lane["sol_volume"], 9),
+        },
+    })
+    if status != "graduated_to_birdeye":
+        print(
+            f"[Bot S] LAUNCH LANE EXIT → mint={mint} status={status} age={age:.1f}s "
+            f"ticks={lane['ticks']} vol={lane['sol_volume']:.3f} SOL"
+        )
+
+
+def prune_launch_lanes(now: float | None = None):
+    now = time.monotonic() if now is None else now
+    for mint in list(helius_launch_lanes.keys()):
+        lane = helius_launch_lanes.get(mint)
+        if lane is None:
+            continue
+        if mint in active_tokens_cache:
+            _lane_exit(mint, "graduated_to_birdeye", now)
+            continue
+        age = now - lane["detected_mono"]
+        if age >= LAUNCH_LANE_MAX_AGE_SEC:
+            _lane_exit(mint, "expired", now)
+        elif age >= LAUNCH_LANE_QUIET_AFTER_SEC and (
+            lane["ticks"] < LAUNCH_LANE_MIN_TICKS
+            and lane["sol_volume"] < LAUNCH_LANE_MIN_SOL_VOLUME
+        ):
+            _lane_exit(mint, "quiet_dropped", now)
+
+
+def _make_lane_room(now: float):
+    if len(helius_launch_lanes) < LAUNCH_LANE_MAX_MINTS:
+        return
+    prune_launch_lanes(now)
+    while len(helius_launch_lanes) >= LAUNCH_LANE_MAX_MINTS and helius_launch_lanes:
+        items = list(helius_launch_lanes.items())
+        quiet = [
+            (m, l) for m, l in items
+            if l["ticks"] < LAUNCH_LANE_MIN_TICKS and l["sol_volume"] < LAUNCH_LANE_MIN_SOL_VOLUME
+        ]
+        older_quiet = [(m, l) for m, l in quiet if now - l["detected_mono"] >= LAUNCH_LANE_PROTECT_SEC]
+        pool = older_quiet or quiet or items
+        victim = min(pool, key=lambda ml: ml[1]["detected_mono"])[0]
+        _lane_exit(victim, "cap_evicted", now)
+
+
+def admit_helius_launches(event: dict) -> list:
+    """Detect launches in this tx and admit new mints to the fast lane. Returns detected launches."""
+    launches = detect_pumpfun_launches(event)
+    if not launches:
+        return []
+    now_mono = time.monotonic()
+    now_wall = int(time.time())
+    created_at = event.get("blockTime") or now_wall
+    for l in launches:
+        mint = l["mint"]
+        launch_stats["launches_detected"] += 1
+        if mint in helius_launch_seen:
+            continue
+        helius_launch_seen.add(mint)
+        already_active = mint in active_tokens_cache
+        if already_active:
+            launch_stats["already_birdeye_active"] += 1
+        else:
+            _make_lane_room(now_mono)
+            helius_launch_lanes[mint] = {
+                "detected_mono": now_mono,
+                "detected_at": now_wall,
+                "created_at": created_at,
+                "ticks": 0,
+                "sol_volume": 0.0,
+                "first_tick_age_s": None,
+            }
+            launch_stats["lane_admitted"] += 1
+        record = {
+            "mint": mint,
+            "discovery_source": "helius_launch",
+            "kind": l["kind"],
+            "creator": l["creator"],
+            "created_at": created_at,
+            "discovered_at": now_wall,
+            "slot": event.get("slot"),
+            "signature": event.get("signature"),
+            "status": "already_active" if already_active else "lane",
+            "ticks": 0,
+            "sol_volume": 0.0,
+        }
+        _queue_launch_redis({
+            "op": "launch",
+            "mint": mint,
+            "creator": l["creator"] or "unknown",
+            "created_at": created_at,
+            "discovered_at": now_wall,
+            "record": record,
+            "event": {"type": "helius_launch", **record},
+        })
+        print(
+            f"[Bot S] HELIUS LAUNCH → mint={mint} kind={l['kind']} "
+            f"lane={len(helius_launch_lanes)}{' (already birdeye active)' if already_active else ''} "
+            f"sig={event.get('signature')}"
+        )
+    return launches
+
+
+def lane_active_mints() -> set:
+    if not helius_launch_lanes:
+        return set()
+    prune_launch_lanes()
+    return set(helius_launch_lanes.keys())
+
+
+def tag_tick_source(tick: dict | None, lane_mints: set):
+    """Tag emitted ticks so launch-lane ticks can be separated from Birdeye-discovered ones."""
+    if not tick or not isinstance(tick, dict):
+        return tick
+    mint = tick.get("mint")
+    if mint in lane_mints and mint not in active_tokens_cache:
+        tick["discovery_source"] = "helius_launch"
+        lane = helius_launch_lanes.get(mint)
+        if lane is not None:
+            age = time.monotonic() - lane["detected_mono"]
+            tick["launch_age_s"] = round(age, 3)
+            if tick.get("type") == "swap_tick":
+                lane["ticks"] += 1
+                try:
+                    lane["sol_volume"] += abs(float(tick.get("sol_amount") or 0))
+                except (TypeError, ValueError):
+                    pass
+                if lane["first_tick_age_s"] is None:
+                    lane["first_tick_age_s"] = round(age, 3)
+                launch_stats["lane_ticks"] += 1
+                if age <= 5:
+                    launch_stats["lane_ticks_age_le_5s"] += 1
+                if age <= 10:
+                    launch_stats["lane_ticks_age_le_10s"] += 1
+                if age <= 60:
+                    launch_stats["lane_ticks_age_le_60s"] += 1
+    elif mint in helius_launch_seen:
+        tick["discovery_source"] = "birdeye+helius_launch"
+    else:
+        tick["discovery_source"] = "birdeye"
+    return tick
+
+
+def _write_launch_ops(ops: list):
+    pipe = r.pipeline(transaction=False)
+    for op in ops:
+        mint = op["mint"]
+        if op["op"] == "launch":
+            meta_key = f"TOKEN_METADATA:{mint}"
+            # Only create metadata if absent, so an existing Birdeye record is never overwritten.
+            if not r.exists(meta_key):
+                pipe.hset(meta_key, mapping={
+                    "mint": mint,
+                    "creator": op["creator"],
+                    "ts": int(op["created_at"]),
+                    "created_at": int(op["created_at"]),
+                    "discovered_at": int(op["discovered_at"]),
+                    "added_at": int(op["discovered_at"]),
+                    "discovery_source": "helius_launch",
+                    "ticks": 0,
+                    "sol_volume": 0,
+                })
+            else:
+                pipe.hsetnx(meta_key, "helius_launch_detected_at", int(op["discovered_at"]))
+            pipe.hset(HELIUS_LAUNCH_TOKENS, mint, json.dumps(op["record"]))
+        elif op["op"] == "exit":
+            raw = r.hget(HELIUS_LAUNCH_TOKENS, mint)
+            try:
+                rec = json.loads(raw) if raw else {"mint": mint}
+            except Exception:
+                rec = {"mint": mint}
+            rec.update(op["record_update"])
+            pipe.hset(HELIUS_LAUNCH_TOKENS, mint, json.dumps(rec))
+        pipe.rpush(HELIUS_LAUNCH_EVENTS, json.dumps(op["event"]))
+    pipe.ltrim(HELIUS_LAUNCH_EVENTS, -HELIUS_LAUNCH_EVENTS_MAX, -1)
+    pipe.execute()
+
+
+async def launch_redis_writer_loop():
+    global launch_redis_queue
+    if launch_redis_queue is None:
+        launch_redis_queue = asyncio.Queue()
+    while True:
+        first = await launch_redis_queue.get()
+        ops = [first]
+        while True:
+            try:
+                ops.append(launch_redis_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        try:
+            await asyncio.to_thread(_write_launch_ops, ops)
+        except Exception as e:
+            launch_stats["redis_errors"] += 1
+            print(f"[Bot S] Launch Redis writer error ({len(ops)} ops): {e}")
+
+
+async def launch_lane_prune_loop():
+    while True:
+        await asyncio.sleep(5)
+        try:
+            prune_launch_lanes()
+        except Exception as e:
+            print(f"[Bot S] Launch lane prune error: {e}")
+
+
 
 def build_pumpfun_swaps_subscription():
     return {
@@ -764,19 +1287,47 @@ def process_frame(raw) -> tuple[int, int, dict]:
         if not isinstance(tx, dict):
             discards["not_dict"] = discards.get("not_dict", 0) + 1
             continue
+        if "transaction" in tx and not isinstance(tx.get("transaction"), dict):
+            discards["not_dict"] = discards.get("not_dict", 0) + 1
+            continue
 
-        tick, reason = normalize_pumpfun_swap(tx)
-        if tick:
-            push_tick(tick)
-            ticks_inc += 1
-            print(
-                f"[Bot S] tick → mint={tick['mint']} "
-                f"side={tick.get('side') or ('lp_' + str(tick.get('direction')))} "
-                f"sol={tick['sol_amount']} "
-                f"sig={tick['signature']}"
-            )
-        else:
-            discards[reason] = discards.get(reason, 0) + 1
+        try:
+            pending_extra_ticks.clear()
+            try:
+                admit_helius_launches(tx)
+            except Exception as e:
+                launch_stats["detect_errors"] += 1
+                print(f"[Bot S] Launch detection error: {e}")
+            lane_snapshot = set(helius_launch_lanes.keys())
+            tick, reason = normalize_pumpfun_swap(tx)
+            extra_ticks = list(pending_extra_ticks)
+            pending_extra_ticks.clear()
+            if tick:
+                tag_tick_source(tick, lane_snapshot | set(helius_launch_lanes.keys()))
+                push_tick(tick)
+                ticks_inc += 1
+                print(
+                    f"[Bot S] tick → mint={tick['mint']} "
+                    f"side={tick.get('side') or ('lp_' + str(tick.get('direction')))} "
+                    f"sol={tick['sol_amount']} "
+                    f"sig={tick['signature']}"
+                    + (f" src={tick.get('discovery_source')}" if tick.get("discovery_source") == "helius_launch" else "")
+                )
+            else:
+                discards[reason] = discards.get(reason, 0) + 1
+            for extra in extra_ticks:
+                tag_tick_source(extra, lane_snapshot | set(helius_launch_lanes.keys()))
+                push_tick(extra)
+                ticks_inc += 1
+                print(
+                    f"[Bot S] tick → mint={extra['mint']} "
+                    f"side={extra.get('side') or ('lp_' + str(extra.get('direction')))} "
+                    f"sol={extra['sol_amount']} "
+                    f"sig={extra['signature']} src={extra.get('discovery_source')} (launch tick alongside active mint)"
+                )
+        except Exception as e:
+            discards["tx_processing_error"] = discards.get("tx_processing_error", 0) + 1
+            print(f"[Bot S] Transaction processing error: {e}")
     return raw_inc, ticks_inc, discards
 
 # Processor-side counters (shared with stats printer)
@@ -837,7 +1388,15 @@ async def print_stats_loop():
             f"sol_src=[wsol={sol_source_counts['wsol']}, non_fp_sol={sol_source_counts['non_fp_sol']}, "
             f"fp_sol={sol_source_counts['fp_sol']}]  "
             f"leg_fix=[fee_fix={swap_leg_fix_counts['fee_fix']}, rt_fix={swap_leg_fix_counts['rt_fix']}, "
-            f"errors={swap_leg_fix_counts['errors']}]"
+            f"errors={swap_leg_fix_counts['errors']}]  "
+            f"launch=[detected={launch_stats['launches_detected']}, lane={len(helius_launch_lanes)}, "
+            f"admitted={launch_stats['lane_admitted']}, lane_ticks={launch_stats['lane_ticks']}, "
+            f"lane_ticks_le5s={launch_stats['lane_ticks_age_le_5s']}, lane_ticks_le10s={launch_stats['lane_ticks_age_le_10s']}, "
+            f"lane_ticks_le60s={launch_stats['lane_ticks_age_le_60s']}, extra={launch_stats['extra_launch_ticks']}, "
+            f"quiet={launch_stats['quiet_dropped']}, expired={launch_stats['expired']}, "
+            f"graduated={launch_stats['graduated_to_birdeye']}, cap_evicted={launch_stats['cap_evicted']}, "
+            f"already_active={launch_stats['already_birdeye_active']}, detect_errors={launch_stats['detect_errors']}, "
+            f"redis_errors={launch_stats['redis_errors']}, last_lag={queue_stats['last_lag_ms']:.0f}ms]"
         )
         proc_counters["raw_notifications"] = 0
         proc_counters["ticks_emitted"] = 0
@@ -860,6 +1419,8 @@ async def run_stream_ingester():
         asyncio.create_task(redis_writer_loop()),
         asyncio.create_task(frame_processor_loop()),
         asyncio.create_task(print_stats_loop()),
+        asyncio.create_task(launch_redis_writer_loop()),
+        asyncio.create_task(launch_lane_prune_loop()),
     ]
 
     delay = 5
