@@ -496,6 +496,76 @@ def correct_swap_leg_amounts(tx: dict, meta: dict, mint: str,
     return token_amount, sol_amount, None
 
 
+def pump_curve_transfer_amounts(tx: dict, meta: dict, mint: str):
+    """Pair Pump.fun bonding-curve token transfers with native SOL transfers of the curve.
+    Returns (signed token amount, signed SOL amount) from the trader's perspective, or None.
+    """
+    try:
+        keys = _all_account_keys(tx, meta)
+        if PUMP_BONDING_CURVE_PROGRAM not in keys:
+            return None
+        acct_map = _token_account_map(tx, meta)
+        tokens = [t for t in _parsed_token_transfers(tx, meta, acct_map) if t["mint"] == mint]
+        if not tokens:
+            return None
+
+        native = []
+        msg = tx.get("transaction", {}).get("message", {}) or {}
+        instructions = list(enumerate(msg.get("instructions") or []))
+        for g in meta.get("innerInstructions") or []:
+            instructions += [(g.get("index"), ix) for ix in g.get("instructions") or []]
+        for outer, ix in instructions:
+            if not isinstance(ix, dict) or (ix.get("program") != "system" and ix.get("programId") != "11111111111111111111111111111111"):
+                continue
+            p = ix.get("parsed")
+            if not isinstance(p, dict) or p.get("type") not in ("transfer", "transferWithSeed"):
+                continue
+            info = p.get("info") or {}
+            native.append((outer, info.get("source"), info.get("destination"), float(info.get("lamports") or 0) / 1e9))
+
+        owners = {}
+        for t in tokens:
+            for side_key in ("src", "dst"):
+                owner = (acct_map.get(t[side_key]) or (None,))[0]
+                if owner:
+                    owners.setdefault(owner, [])
+
+        candidates = []
+        signers = {a.get("pubkey") for a in _account_keys(tx) if isinstance(a, dict) and a.get("signer")}
+        if _account_keys(tx):
+            signers.add(_key_str(_account_keys(tx)[0]))
+        for owner in owners:
+            if owner in signers:
+                continue
+            buy_tok = sell_tok = buy_sol = sell_sol = 0.0
+            for outer in {t["outer"] for t in tokens}:
+                out_tok = sum(t["amt"] for t in tokens if t["outer"] == outer and (acct_map.get(t["src"]) or (None,))[0] == owner
+                              and (acct_map.get(t["dst"]) or (None,))[0] != owner)
+                in_tok = sum(t["amt"] for t in tokens if t["outer"] == outer and (acct_map.get(t["dst"]) or (None,))[0] == owner
+                             and (acct_map.get(t["src"]) or (None,))[0] != owner)
+                sol_in = sum(a for o, s, d, a in native if o == outer and d == owner and s != owner)
+                sol_out = sum(a for o, s, d, a in native if o == outer and s == owner and d != owner)
+                if out_tok > 0 and sol_in > 0 and in_tok == 0:
+                    buy_tok += out_tok
+                    buy_sol += sol_in
+                elif in_tok > 0 and sol_out > 0 and out_tok == 0:
+                    sell_tok += in_tok
+                    sell_sol += sol_out
+            total_tok = buy_tok + sell_tok
+            total_sol = buy_sol + sell_sol
+            if total_tok > 0 and total_sol >= MIN_SOL_THRESHOLD and total_sol <= LP_SOL_THRESHOLD:
+                if buy_sol >= sell_sol:
+                    candidates.append((total_sol, total_tok, -total_sol))
+                else:
+                    candidates.append((total_sol, -total_tok, total_sol))
+        if len(candidates) != 1:
+            return None
+        _, tok, sol = candidates[0]
+        return tok, sol
+    except Exception:
+        return None
+
+
 def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     signature = event.get("signature")
     if is_duplicate(signature):
@@ -588,6 +658,16 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
     token_amount, sol_amount, leg_fix = correct_swap_leg_amounts(tx, meta, mint, token_amount, sol_amount)
     if leg_fix:
         swap_leg_fix_counts[leg_fix] += 1
+
+    curve = pump_curve_transfer_amounts(tx, meta, mint)
+    if curve is not None:
+        curve_tok, curve_sol = curve
+        # Only replace a materially inconsistent result; retain existing normal ticks.
+        current_price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else 0
+        curve_price = abs(curve_sol) / abs(curve_tok)
+        ratio = current_price / curve_price
+        if ratio < 0.8 or ratio > 1.25 or (sol_amount < 0) != (curve_sol < 0):
+            token_amount, sol_amount = curve_tok, curve_sol
 
     price = abs(sol_amount) / abs(token_amount) if token_amount != 0 else None
 
