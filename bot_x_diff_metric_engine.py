@@ -40,6 +40,50 @@ SINGLE_WALLET_CONCENTRATION_ENFORCE = False
 # over the last 10s is at least this many percent per SOL.
 THIN_BOOK_IMPACT_THRESHOLD = 15.0
 
+# Launch-minute filter: block a buy signal when the token is <= 60s old and buy SOL
+# in the last 5s is above this level. On gb57 delayed-entry replay this cut launch-minute
+# ImmDrop from 42% to ~22% and lifted the median from -13.5% to -7.2%; the same direction
+# held on delayed replays of gb51-gb54 (prior launch-minute ImmDrop 45% -> 21%).
+LAUNCH_FILTER_MAX_AGE_SEC = 60
+LAUNCH_FILTER_MAX_BUY_SOL_5S = 8.0
+LAUNCH_FILTER_BLOCKED = "LAUNCH_FILTER_BLOCKED"
+LAUNCH_FILTER_BLOCKED_MAX = 2000
+STREAM_DIFF_TICKS_MAX = 3000   # Bot C reads only the last 200 diff snapshots
+TOKEN_METADATA_PREFIX = "TOKEN_METADATA:"
+_created_cache: dict[str, float | None] = {}
+
+
+def token_age_seconds(mint: str, ts: float, tick: dict) -> float | None:
+    """Age of the token at ts. Prefer launch_age_s on the tick, else TOKEN_METADATA created/ts."""
+    la = tick.get("launch_age_s") if isinstance(tick, dict) else None
+    if la is not None:
+        try:
+            return float(la)
+        except (TypeError, ValueError):
+            pass
+    if mint not in _created_cache:
+        created = None
+        try:
+            meta = r.hgetall(f"{TOKEN_METADATA_PREFIX}{mint}") or {}
+            raw = meta.get("created_at") or meta.get("ts")
+            if raw not in (None, ""):
+                created = float(raw)
+        except Exception:
+            created = None
+        _created_cache[mint] = created
+    created = _created_cache.get(mint)
+    if created is None:
+        return None
+    return float(ts) - created
+
+
+def launch_filter_blocks(mint: str, ts: float, tick: dict, buy_sol_5s: float) -> tuple[bool, float | None]:
+    age = token_age_seconds(mint, ts, tick)
+    if age is None or age > LAUNCH_FILTER_MAX_AGE_SEC or age < 0:
+        return False, age
+    return buy_sol_5s > LAUNCH_FILTER_MAX_BUY_SOL_5S, age
+
+
 SHADOW_KEYS = (
     "unique_buyers_5s", "unique_buyers_10s", "buyer_cohort_5s", "is_two_buyer_cohort",
     "top_buyer_share_5s", "top_buyer_share_10s", "single_wallet_concentrated", "concentration_threshold",
@@ -250,8 +294,8 @@ class DiffMetricState:
         # Multi-tick buy-flow path: steady buying (>= 1.8 SOL of buys in 5s,
         # with buys >= 80% of the 5s SOL flow), evaluated on buy ticks only
         buy_flow_signal = False
+        buy_sol_5s = sum(x for _, sd, x in self.flow5s if sd == "buy")
         if side == "buy":
-            buy_sol_5s  = sum(x for _, sd, x in self.flow5s if sd == "buy")
             sell_sol_5s = sum(x for _, sd, x in self.flow5s if sd == "sell")
             flow_total_5s = buy_sol_5s + sell_sol_5s
             buy_flow_signal = (
@@ -358,6 +402,7 @@ class DiffMetricState:
             "buys_last_5s":     buys_last_5s,
             "velocity_ok":      velocity_ok,
             "velocity_5s_pct_per_s": velocity_5s,
+            "buy_sol_5s":       buy_sol_5s,
         }
         snapshot.update(shadow)
 
@@ -556,7 +601,39 @@ def run_diff_metric_engine():
             )
 
 
+            # Debug push (capped: readers only use the tail)
+            try:
+                r.ltrim(STREAM_DIFF_TICKS, -STREAM_DIFF_TICKS_MAX, -1)
+            except Exception as e:
+                print(f"[Bot X] diff trim error: {e}")
+
             if snapshot["signal_buy"]:
+                buy_sol_5s = float(snapshot.get("buy_sol_5s") or 0.0)
+                blocked, age = launch_filter_blocks(mint, snapshot["ts"], tick, buy_sol_5s)
+                if blocked:
+                    # Do not start the cooldown: a later launch-minute tick on this mint may pass.
+                    state.last_signal_ts = 0 if state.last_signal_ts == snapshot["ts"] else state.last_signal_ts
+                    blocked_rec = {
+                        "type": "launch_filter_blocked",
+                        "mint": mint,
+                        "ts": snapshot["ts"],
+                        "age_s": None if age is None else round(age, 3),
+                        "buy_sol_5s": round(buy_sol_5s, 6),
+                        "discovery_source": tick.get("discovery_source"),
+                        "reason": "launch_minute_buy_sol_5s",
+                        **{k: snapshot.get(k) for k in SHADOW_KEYS},
+                    }
+                    try:
+                        r.rpush(LAUNCH_FILTER_BLOCKED, json.dumps(blocked_rec))
+                        r.ltrim(LAUNCH_FILTER_BLOCKED, -LAUNCH_FILTER_BLOCKED_MAX, -1)
+                    except Exception as e:
+                        print(f"[Bot X] blocked-signal log error: {e}")
+                    print(
+                        f"[Bot X] LAUNCH_FILTER_BLOCK mint={mint} t={snapshot['ts']} "
+                        f"age={'n/a' if age is None else format(age, '.1f')} "
+                        f"buy_sol_5s={buy_sol_5s:.3f} src={tick.get('discovery_source')}"
+                    )
+                    continue
                 r.rpush(STREAM_DIFF_METRIC, json.dumps({
                     "type": "buy_signal",
                     "mint": mint,

@@ -29,6 +29,9 @@ EARLY_DISCARD_AFTER_SECONDS = 5 * 60   # mint must have been in ACTIVE_TOKENS fo
 EARLY_DISCARD_MIN_TICKS = 4            # fewer than this many ticks -> quiet
 EARLY_DISCARD_MIN_SOL_VOLUME = 1.5     # less than this total SOL volume -> quiet
 EARLY_DISCARD_CHECK_INTERVAL = 30      # run early-discard check every 30 seconds
+TOKEN_METADATA_TTL_SEC = 3600          # TOKEN_METADATA:{mint} expires 1h after last write
+DISCARDED_MINTS_TTL_SEC = 3600         # refreshed whenever a mint is discarded
+STREAM_DISCOVERY_MAX = 2000            # cap discovery event list (write-only log)
 
 r = redis.Redis(
     host=YOUR_HOST,
@@ -94,6 +97,7 @@ def ingest_new_ticks():
                     "ticks": st["ticks"],
                     "sol_volume": round(st["sol_volume"], 9),
                 })
+                r.expire(key, TOKEN_METADATA_TTL_SEC)
     except Exception as e:
         print(f"[Bot D] tick tracking error: {e}")
 
@@ -120,7 +124,10 @@ def get_mint_stats(mint, meta, now):
 def mark_discarded(mint):
     discarded_mints.add(mint)
     r.sadd(DISCARDED_MINTS, mint)
-    r.hset(f"TOKEN_METADATA:{mint}", "discarded_at", int(time.time()))
+    r.expire(DISCARDED_MINTS, DISCARDED_MINTS_TTL_SEC)
+    key = f"TOKEN_METADATA:{mint}"
+    r.hset(key, "discarded_at", int(time.time()))
+    r.expire(key, TOKEN_METADATA_TTL_SEC)
 
 # ---------------------------------------
 # Birdeye fetch
@@ -207,7 +214,8 @@ def fetch_new_tokens():
 def add_active_token(mint, creator, ts):
     added_at = int(time.time())
     r.sadd(ACTIVE_TOKENS, mint)
-    r.hset(f"TOKEN_METADATA:{mint}", mapping={
+    meta_key = f"TOKEN_METADATA:{mint}"
+    r.hset(meta_key, mapping={
         "mint": mint,
         "creator": creator,
         "ts": ts,
@@ -215,6 +223,7 @@ def add_active_token(mint, creator, ts):
         "ticks": 0,
         "sol_volume": 0,
     })
+    r.expire(meta_key, TOKEN_METADATA_TTL_SEC)
 
     # keep any ticks already counted for this mint before it was (re)added
     prev = mint_stats.get(mint) or {}
@@ -230,6 +239,7 @@ def add_active_token(mint, creator, ts):
         "creator": creator,
         "ts": ts
     }))
+    r.ltrim(STREAM_DISCOVERY, -STREAM_DISCOVERY_MAX, -1)
 
 def cleanup_old_tokens():
     """Age-based removal – hard backstop."""
@@ -292,6 +302,7 @@ def run_discovery():
     last_early_check = time.time()
 
     while True:
+      try:
         ingest_new_ticks()
 
         tokens = fetch_new_tokens()
@@ -320,6 +331,10 @@ def run_discovery():
             last_early_check = time.time()
 
         time.sleep(5)
+      except Exception as e:
+        # Redis OOM / transient errors must not kill discovery (gb57 crashed here).
+        print(f"[Bot D] loop error (continuing): {type(e).__name__}: {e}")
+        time.sleep(2)
 
 if __name__ == "__main__":
     run_discovery()

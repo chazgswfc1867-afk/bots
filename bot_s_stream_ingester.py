@@ -97,6 +97,19 @@ async def refresh_active_tokens_loop():
         except Exception as e:
             print(f"[Bot S] ACTIVE_TOKENS cache refresh error: {e}")
 
+# Local append-only archive of every tick Bot S emits, so the full run can be
+# replayed even if Redis rejects writes. Contains tick JSON only (no credentials).
+TICK_ARCHIVE_PATH = os.getenv("BOT_S_TICK_ARCHIVE", "/tmp/gb58-ticks.jsonl")
+
+def _archive_ticks(batch):
+    if not TICK_ARCHIVE_PATH:
+        return
+    try:
+        with open(TICK_ARCHIVE_PATH, "a") as f:
+            f.write("\n".join(batch) + "\n")
+    except Exception as e:
+        print(f"[Bot S] tick archive error: {e}")
+
 async def redis_writer_loop():
     while True:
         first = await tick_write_queue.get()
@@ -106,6 +119,7 @@ async def redis_writer_loop():
                 batch.append(tick_write_queue.get_nowait())
             except asyncio.QueueEmpty:
                 break
+        await asyncio.to_thread(_archive_ticks, batch)
         try:
             await asyncio.to_thread(r.rpush, STREAM_TICKS, *batch)
             queue_stats["ticks_written"] += len(batch)
@@ -872,13 +886,13 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
 # its 12-slot cap). They are tracked in the HELIUS_LAUNCH_TOKENS hash and TOKEN_METADATA:{mint}.
 HELIUS_LAUNCH_TOKENS = "HELIUS_LAUNCH_TOKENS"   # Redis HASH mint -> JSON record
 HELIUS_LAUNCH_EVENTS = "HELIUS_LAUNCH_EVENTS"   # Redis LIST of launch / lane-exit events
-HELIUS_LAUNCH_EVENTS_MAX = 20000
-LAUNCH_LANE_MAX_MINTS = 60          # concurrent fast-lane mints
+HELIUS_LAUNCH_EVENTS_MAX = 4000   # gb57 produced ~1,630 events in 30 min
+LAUNCH_LANE_MAX_MINTS = 150         # concurrent fast-lane mints (gb57: 60 filled constantly; ~48 launches/min)
 LAUNCH_LANE_QUIET_AFTER_SEC = 60    # quiet check age (since detection)
 LAUNCH_LANE_MIN_TICKS = 4           # quiet if ticks < 4 AND sol volume < 1.5 (same as Bot D)
 LAUNCH_LANE_MIN_SOL_VOLUME = 1.5
 LAUNCH_LANE_MAX_AGE_SEC = 240       # graduate/expire from the lane after this age
-LAUNCH_LANE_PROTECT_SEC = 15        # when the lane is full, prefer not to evict mints younger than this
+LAUNCH_LANE_PROTECT_SEC = 20        # when the lane is full, never cap-evict mints younger than this
 
 PUMP_CREATE_DISCRIMINATORS = {
     bytes([24, 30, 200, 40, 5, 28, 7, 119]): ("create", 7),      # legacy Create: creator at account 7
@@ -904,6 +918,7 @@ launch_stats = {
     "cap_evicted": 0,
     "detect_errors": 0,
     "redis_errors": 0,
+    "protected_overflow": 0,
 }
 pending_extra_ticks: list = []
 
@@ -1046,8 +1061,19 @@ def _make_lane_room(now: float):
             (m, l) for m, l in items
             if l["ticks"] < LAUNCH_LANE_MIN_TICKS and l["sol_volume"] < LAUNCH_LANE_MIN_SOL_VOLUME
         ]
-        older_quiet = [(m, l) for m, l in quiet if now - l["detected_mono"] >= LAUNCH_LANE_PROTECT_SEC]
-        pool = older_quiet or quiet or items
+        # Never cap-evict a mint younger than LAUNCH_LANE_PROTECT_SEC: it has not had
+        # time to trade. Prefer older quiet mints, then the oldest unprotected mint.
+        # If every lane mint is protected, admit anyway (temporary overflow) rather
+        # than dropping a brand-new launch.
+        unprotected = [(m, l) for m, l in items if now - l["detected_mono"] >= LAUNCH_LANE_PROTECT_SEC]
+        if not unprotected:
+            launch_stats["protected_overflow"] += 1
+            return
+        older_quiet = [
+            ml for ml in unprotected
+            if ml[1]["ticks"] < LAUNCH_LANE_MIN_TICKS and ml[1]["sol_volume"] < LAUNCH_LANE_MIN_SOL_VOLUME
+        ]
+        pool = older_quiet or unprotected
         victim = min(pool, key=lambda ml: ml[1]["detected_mono"])[0]
         _lane_exit(victim, "cap_evicted", now)
 
@@ -1171,6 +1197,7 @@ def _write_launch_ops(ops: list):
                 })
             else:
                 pipe.hsetnx(meta_key, "helius_launch_detected_at", int(op["discovered_at"]))
+            pipe.expire(meta_key, TOKEN_METADATA_TTL_SEC)
             pipe.hset(HELIUS_LAUNCH_TOKENS, mint, json.dumps(op["record"]))
         elif op["op"] == "exit":
             raw = r.hget(HELIUS_LAUNCH_TOKENS, mint)
@@ -1183,6 +1210,35 @@ def _write_launch_ops(ops: list):
         pipe.rpush(HELIUS_LAUNCH_EVENTS, json.dumps(op["event"]))
     pipe.ltrim(HELIUS_LAUNCH_EVENTS, -HELIUS_LAUNCH_EVENTS_MAX, -1)
     pipe.execute()
+    _prune_launch_hash()
+
+
+TOKEN_METADATA_TTL_SEC = 3600          # TOKEN_METADATA:{mint} expires 1h after last write
+LAUNCH_HASH_KEEP_SEC = 3600            # drop HELIUS_LAUNCH_TOKENS records older than 1h
+_last_launch_hash_prune = 0.0
+
+def _prune_launch_hash():
+    """Remove stale HELIUS_LAUNCH_TOKENS hash fields (older than LAUNCH_HASH_KEEP_SEC)."""
+    global _last_launch_hash_prune
+    now = time.time()
+    if now - _last_launch_hash_prune < 60:
+        return
+    _last_launch_hash_prune = now
+    try:
+        stale = []
+        for mint, raw in (r.hgetall(HELIUS_LAUNCH_TOKENS) or {}).items():
+            try:
+                rec = json.loads(raw)
+                ts = float(rec.get("discovered_at") or rec.get("created_at") or 0)
+            except Exception:
+                ts = 0
+            if ts and now - ts > LAUNCH_HASH_KEEP_SEC:
+                stale.append(mint)
+        if stale:
+            r.hdel(HELIUS_LAUNCH_TOKENS, *stale)
+    except Exception as e:
+        launch_stats["redis_errors"] += 1
+        print(f"[Bot S] launch hash prune error: {e}")
 
 
 async def launch_redis_writer_loop():
@@ -1396,7 +1452,7 @@ async def print_stats_loop():
             f"quiet={launch_stats['quiet_dropped']}, expired={launch_stats['expired']}, "
             f"graduated={launch_stats['graduated_to_birdeye']}, cap_evicted={launch_stats['cap_evicted']}, "
             f"already_active={launch_stats['already_birdeye_active']}, detect_errors={launch_stats['detect_errors']}, "
-            f"redis_errors={launch_stats['redis_errors']}, last_lag={queue_stats['last_lag_ms']:.0f}ms]"
+            f"redis_errors={launch_stats['redis_errors']}, overflow={launch_stats['protected_overflow']}, last_lag={queue_stats['last_lag_ms']:.0f}ms]"
         )
         proc_counters["raw_notifications"] = 0
         proc_counters["ticks_emitted"] = 0

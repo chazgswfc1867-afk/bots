@@ -13,6 +13,8 @@ YOUR_PASSWORD = os.getenv("YOUR_PASSWORD")
 
 STREAM_TICKS = "STREAM_TICKS"
 STREAM_WALLET_VELOCITY = "STREAM_WALLET_VELOCITY"
+# Bot X only reads the newest ~40 entries (LRANGE -lookback -1), so keeping the tail is safe.
+STREAM_WALLET_VELOCITY_MAX = 2000
 
 r = redis.Redis(
     host=YOUR_HOST,
@@ -175,6 +177,7 @@ def run_wallet_velocity_engine():
             snapshot = state.ingest_tick(tick)
             if snapshot:
                 r.rpush(STREAM_WALLET_VELOCITY, json.dumps(snapshot))
+                r.ltrim(STREAM_WALLET_VELOCITY, -STREAM_WALLET_VELOCITY_MAX, -1)
                 print(
                     f"[Bot W] snapshot → mint={mint} "
                     f"wallets_total={snapshot['wallets_total']} "
