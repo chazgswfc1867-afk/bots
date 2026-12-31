@@ -126,6 +126,9 @@ r = redis.Redis(
     username="default",
     password=YOUR_PASSWORD,
     decode_responses=True,
+    socket_timeout=5,
+    socket_connect_timeout=5,
+    socket_keepalive=True,
 )
 
 # ---------------------------------------------------------
@@ -179,7 +182,7 @@ class DiffMetricState:
         while window and window[0][0] < cutoff:
             window.popleft()
 
-    def ingest_tick(self, tick: dict, wallet_velocity_snapshot: dict | None = None):
+    def ingest_tick(self, tick: dict, wallet_velocity_snapshot: dict | None = None, refresh_wallet=None):
         side = tick.get("side")
         ts   = tick.get("ts")
 
@@ -357,6 +360,19 @@ class DiffMetricState:
         # 6. Cooldown (per mint, SIGNAL_COOLDOWN_SEC after the last buy signal)
         cooldown_ok = (ts - self.last_signal_ts) > SIGNAL_COOLDOWN_SEC
 
+        # Read current wallet data whenever it can affect a buy decision.
+        if refresh_wallet is not None and (
+            volume_signal and price_ok and rising_ok and density_ok
+            and cooldown_ok and velocity_ok
+        ):
+            wallet_velocity_snapshot = refresh_wallet()
+            unique_buyers_ok = True
+            if wallet_velocity_snapshot is not None:
+                wallets_buy = wallet_velocity_snapshot.get("wallets_buy", 0) or 0
+                buy_wallet_ratio = wallet_velocity_snapshot.get("buy_wallet_ratio") or 0.0
+                if wallets_buy < 2 and buy_wallet_ratio < 0.5:
+                    unique_buyers_ok = False
+
         signal_buy = (
             volume_signal and
             unique_buyers_ok and
@@ -506,6 +522,75 @@ def fetch_latest_wallet_velocity(mint: str, lookback: int = 40):
     return None
 
 
+# Reuse the same wallet-velocity window briefly and batch diagnostic snapshot writes.
+# Buy signals are still published immediately, after their diagnostic snapshots.
+WALLET_CACHE_SEC = 0.10
+DIFF_BATCH_SIZE = 20
+DIFF_FLUSH_SEC = 0.10
+_wallet_cache = None
+_wallet_cache_at = 0.0
+_pending_diffs = []
+_pending_diffs_at = 0.0
+
+
+class WalletRefreshError(Exception):
+    pass
+
+
+def fetch_cached_wallet_velocity(mint: str, lookback: int = 40, force=False):
+    global _wallet_cache, _wallet_cache_at
+    now = time.monotonic()
+    if force or _wallet_cache is None or now - _wallet_cache_at >= WALLET_CACHE_SEC:
+        raw_list = r.lrange("STREAM_WALLET_VELOCITY", -lookback, -1)
+        parsed = []
+        for raw in reversed(raw_list):
+            try:
+                parsed.append((True, json.loads(raw)))
+            except Exception:
+                parsed.append((False, None))
+        _wallet_cache = parsed
+        _wallet_cache_at = now
+    for ok, snap in _wallet_cache:
+        if ok and snap.get("mint") == mint and snap.get("type") == "wallet_velocity":
+            return snap
+    return None
+
+
+def flush_diff_snapshots():
+    global _pending_diffs
+    if not _pending_diffs:
+        return
+    pipe = r.pipeline(transaction=False)
+    try:
+        pipe.rpush(STREAM_DIFF_TICKS, *_pending_diffs)
+        pipe.ltrim(STREAM_DIFF_TICKS, -STREAM_DIFF_TICKS_MAX, -1)
+        try:
+            results = pipe.execute(raise_on_error=False)
+        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError):
+            # Redis may already have applied the write. Do not resend and duplicate it.
+            print(f"[Bot X] diff write unconfirmed for {len(_pending_diffs)} snapshots")
+            _pending_diffs = []
+            raise
+    finally:
+        pipe.reset()
+    push_result, trim_result = results
+    # A definite rejected write can be retried without duplicating entries.
+    if isinstance(push_result, Exception):
+        raise push_result
+    _pending_diffs = []
+    if isinstance(trim_result, Exception):
+        print(f"[Bot X] diff trim error: {trim_result}")
+
+
+def queue_diff_snapshot(payload):
+    global _pending_diffs_at
+    if not _pending_diffs:
+        _pending_diffs_at = time.monotonic()
+    _pending_diffs.append(payload)
+    if len(_pending_diffs) > STREAM_DIFF_TICKS_MAX:
+        del _pending_diffs[:-STREAM_DIFF_TICKS_MAX]
+
+
 # ---------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------
@@ -517,8 +602,26 @@ def run_diff_metric_engine():
     mint_states: dict[str, DiffMetricState] = {}
     tick_cursor = TickStreamReader("Bot X")  # start at 0-0, like the previous index 0
 
+    try:
+        _run_diff_loop(mint_states, tick_cursor)
+    finally:
+        try:
+            flush_diff_snapshots()
+        except Exception as e:
+            print(f"[Bot X] diff flush error on shutdown: {e}")
+
+
+def _run_diff_loop(mint_states, tick_cursor):
+    unprocessed_raw = None
     while True:
         try:
+            if _pending_diffs and (
+                not tick_cursor.buffer
+                or len(_pending_diffs) >= DIFF_BATCH_SIZE
+                or time.monotonic() - _pending_diffs_at >= DIFF_FLUSH_SEC
+            ):
+                flush_diff_snapshots()
+
             found, raw = tick_cursor.read_one(r)
             if not found:
                 time.sleep(0.05)
@@ -545,13 +648,34 @@ def run_diff_metric_engine():
                 mint_states[mint] = state
 
             # Single ingest only
-            wv_snap = fetch_latest_wallet_velocity(mint)
-            snapshot = state.ingest_tick(tick, wallet_velocity_snapshot=wv_snap)
+            unprocessed_raw = raw
+            wv_snap = fetch_cached_wallet_velocity(mint)
+            saved_state = None
+
+            def refresh_wallet():
+                try:
+                    return fetch_cached_wallet_velocity(mint, force=True)
+                except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
+                    raise WalletRefreshError() from e
+
+            # Keep a rollback copy so a failed wallet read cannot lose or partly apply a tick.
+            saved_state = {
+                k: (v.copy() if isinstance(v, deque) else v)
+                for k, v in state.__dict__.items()
+            }
+            try:
+                snapshot = state.ingest_tick(
+                    tick, wallet_velocity_snapshot=wv_snap, refresh_wallet=refresh_wallet
+                )
+            except WalletRefreshError as e:
+                state.__dict__.update(saved_state)
+                raise e.__cause__
+            unprocessed_raw = None
             if snapshot is None:
                 continue
 
             # Debug push
-            r.rpush(STREAM_DIFF_TICKS, json.dumps({
+            queue_diff_snapshot(json.dumps({
                 "mint": mint,
                 "ts": snapshot["ts"],
                 "diff_2s": snapshot["diff_2s"],
@@ -600,13 +724,10 @@ def run_diff_metric_engine():
             )
 
 
-            # Debug push (capped: readers only use the tail)
-            try:
-                r.ltrim(STREAM_DIFF_TICKS, -STREAM_DIFF_TICKS_MAX, -1)
-            except Exception as e:
-                print(f"[Bot X] diff trim error: {e}")
-
+            # Diagnostic snapshots are capped when the batch is flushed.
+            # Make them available to Bot C before publishing a buy signal.
             if snapshot["signal_buy"]:
+                flush_diff_snapshots()
                 buy_sol_5s = float(snapshot.get("buy_sol_5s") or 0.0)
                 blocked, age = launch_filter_blocks(mint, snapshot["ts"], tick, buy_sol_5s)
                 if blocked:
@@ -685,6 +806,11 @@ def run_diff_metric_engine():
 
 
         except Exception as e:
+            if unprocessed_raw is not None:
+                if isinstance(e, (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError)):
+                    # The tick has not changed signal state; retry it after reconnecting.
+                    tick_cursor.buffer.appendleft(unprocessed_raw)
+                unprocessed_raw = None
             print(f"[Bot X] Error: {e}")
             time.sleep(1)
 
