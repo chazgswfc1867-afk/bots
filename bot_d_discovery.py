@@ -51,8 +51,9 @@ MAX_ACTIVE_TOKENS = _env_int("BOT_D_MAX_ACTIVE_TOKENS", 50)      # was 12
 SORT_BY = (os.getenv("BOT_D_SORT_BY") or "volume_30m_usd").strip() or "volume_30m_usd"
 MIN_VOLUME_30M_USD = _env_float("BOT_D_MIN_VOLUME_30M_USD", 5000)
 MIN_TRADE_30M_COUNT = _env_int("BOT_D_MIN_TRADE_30M_COUNT", 30)
-MIN_HOLDER = _env_int("BOT_D_MIN_HOLDER", 25)
+MIN_HOLDER = _env_int("BOT_D_MIN_HOLDER", 100)
 MIN_LIQUIDITY_USD = _env_float("BOT_D_MIN_LIQUIDITY_USD", 0)     # 0 = liquidity not enforced
+MIN_MARKET_CAP = _env_float("BOT_D_MIN_MARKET_CAP", 0.0)         # 0 = market cap not enforced
 BIRDEYE_MAX_FILTERS = 4
 BIRDEYE_PAGE_LIMIT = 100
 BIRDEYE_MAX_PAGES = 3
@@ -173,7 +174,7 @@ def build_birdeye_params(now, offset=0):
     """
     Build the meme-list query. Always sorts by SORT_BY desc and bounds the listing
     window to [now - MAX_AGE, now - MIN_AGE]. Quality minimums are added server-side
-    in priority order (volume, holders, trades, liquidity) while staying within
+    in priority order (volume, holders, market cap, trades, liquidity) while staying within
     Birdeye's 4-filter limit; anything not sent is still enforced client-side.
     Returns (params, server_side_quality_filters).
     """
@@ -190,6 +191,7 @@ def build_birdeye_params(now, offset=0):
     for name, value in (
         ("min_volume_30m_usd", MIN_VOLUME_30M_USD),
         ("min_holder", MIN_HOLDER),
+        ("min_market_cap", MIN_MARKET_CAP),
         ("min_trade_30m_count", MIN_TRADE_30M_COUNT),
         ("min_liquidity", MIN_LIQUIDITY_USD),
     ):
@@ -216,6 +218,8 @@ def passes_quality_filters(t, now):
     # Liquidity is only enforced when explicitly configured (> 0): Birdeye reports 0 or
     # near-zero liquidity for many active bonding-curve / freshly graduated mints.
     if MIN_LIQUIDITY_USD > 0 and (_num(t.get("liquidity")) or 0) < MIN_LIQUIDITY_USD:
+        return False
+    if MIN_MARKET_CAP > 0 and (_num(t.get("market_cap")) or 0.0) < MIN_MARKET_CAP:
         return False
     return True
 
@@ -408,6 +412,7 @@ def run_discovery():
         f"sort_by={SORT_BY} desc min_volume_30m_usd={MIN_VOLUME_30M_USD:g} "
         f"min_trade_30m_count={MIN_TRADE_30M_COUNT} min_holder={MIN_HOLDER} "
         f"min_liquidity_usd={MIN_LIQUIDITY_USD:g}{'' if MIN_LIQUIDITY_USD > 0 else ' (not enforced)'} "
+        f"min_mcap={('$' + format(MIN_MARKET_CAP, 'g')) if MIN_MARKET_CAP > 0 else 'off'} "
         f"server_filters={','.join(_sent) or 'none'} (all checks re-applied client-side)"
     )
     last_early_check = time.time()
