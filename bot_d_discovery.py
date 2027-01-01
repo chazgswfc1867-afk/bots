@@ -22,8 +22,40 @@ STREAM_DISCOVERY = "STREAM_DISCOVERY"
 STREAM_TICKS = "STREAM_TICKS"          # Capped Redis STREAM (Bot S xadd; readers use independent stream IDs)
 DISCARDED_MINTS = "DISCARDED_MINTS"    # Redis SET of mints removed from ACTIVE_TOKENS
 
-MAX_AGE_SECONDS = 15 * 60  # 15 minutes
-MAX_ACTIVE_TOKENS = 12     # temporary cap – reduce if latency is still high
+def _env_int(name, default):
+    try:
+        raw = os.getenv(name)
+        return default if raw is None or raw.strip() == "" else int(float(raw.strip()))
+    except (TypeError, ValueError):
+        print(f"[Bot D] invalid {name}; using default {default}")
+        return default
+
+
+def _env_float(name, default):
+    try:
+        raw = os.getenv(name)
+        return default if raw is None or raw.strip() == "" else float(raw.strip())
+    except (TypeError, ValueError):
+        print(f"[Bot D] invalid {name}; using default {default}")
+        return default
+
+
+# Post-launch discovery window and quality bar (env-overridable).
+# Birdeye /defi/v3/token/meme/list accepts at most 4 filter params per request
+# (5 -> HTTP 400 "Maximum 5 concurrently filters"), so the two listing-time bounds
+# plus the two most selective quality minimums go server-side and every check is
+# re-applied client-side.
+MIN_AGE_SECONDS = _env_int("BOT_D_MIN_AGE_SECONDS", 60)          # skip launch-minute mints (age < 60s)
+MAX_AGE_SECONDS = _env_int("BOT_D_MAX_AGE_SECONDS", 15 * 60)     # 15 minutes
+MAX_ACTIVE_TOKENS = _env_int("BOT_D_MAX_ACTIVE_TOKENS", 50)      # was 12
+SORT_BY = (os.getenv("BOT_D_SORT_BY") or "volume_30m_usd").strip() or "volume_30m_usd"
+MIN_VOLUME_30M_USD = _env_float("BOT_D_MIN_VOLUME_30M_USD", 5000)
+MIN_TRADE_30M_COUNT = _env_int("BOT_D_MIN_TRADE_30M_COUNT", 30)
+MIN_HOLDER = _env_int("BOT_D_MIN_HOLDER", 25)
+MIN_LIQUIDITY_USD = _env_float("BOT_D_MIN_LIQUIDITY_USD", 0)     # 0 = liquidity not enforced
+BIRDEYE_MAX_FILTERS = 4
+BIRDEYE_PAGE_LIMIT = 100
+BIRDEYE_MAX_PAGES = 3
 
 # Early-discard (quiet mint) settings
 EARLY_DISCARD_AFTER_SECONDS = 5 * 60   # mint must have been in ACTIVE_TOKENS for ~5 minutes
@@ -127,72 +159,123 @@ def mark_discarded(mint):
 # Birdeye fetch
 # ---------------------------------------
 
+def _num(value):
+    """Parse a Birdeye numeric field; None/invalid -> None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def build_birdeye_params(now, offset=0):
+    """
+    Build the meme-list query. Always sorts by SORT_BY desc and bounds the listing
+    window to [now - MAX_AGE, now - MIN_AGE]. Quality minimums are added server-side
+    in priority order (volume, holders, trades, liquidity) while staying within
+    Birdeye's 4-filter limit; anything not sent is still enforced client-side.
+    Returns (params, server_side_quality_filters).
+    """
+    params = {
+        "sort_by": SORT_BY,
+        "sort_type": "desc",
+        "limit": BIRDEYE_PAGE_LIMIT,
+        "offset": offset,
+        "min_recent_listing_time": now - MAX_AGE_SECONDS,
+        "max_recent_listing_time": now - MIN_AGE_SECONDS,
+    }
+    budget = BIRDEYE_MAX_FILTERS - 2
+    sent = []
+    for name, value in (
+        ("min_volume_30m_usd", MIN_VOLUME_30M_USD),
+        ("min_holder", MIN_HOLDER),
+        ("min_trade_30m_count", MIN_TRADE_30M_COUNT),
+        ("min_liquidity", MIN_LIQUIDITY_USD),
+    ):
+        if value and value > 0 and len(sent) < budget:
+            params[name] = value
+            sent.append(name)
+    return params, sent
+
+
+def passes_quality_filters(t, now):
+    """Client-side re-check of the listing window and every quality minimum. None-safe."""
+    listed = _num(t.get("recent_listing_time"))
+    if not listed:
+        return False
+    age = now - int(listed)
+    if age < MIN_AGE_SECONDS or age > MAX_AGE_SECONDS:
+        return False
+    if (_num(t.get("volume_30m_usd")) or 0) < MIN_VOLUME_30M_USD:
+        return False
+    if (_num(t.get("trade_30m_count")) or 0) < MIN_TRADE_30M_COUNT:
+        return False
+    if (_num(t.get("holder")) or 0) < MIN_HOLDER:
+        return False
+    # Liquidity is only enforced when explicitly configured (> 0): Birdeye reports 0 or
+    # near-zero liquidity for many active bonding-curve / freshly graduated mints.
+    if MIN_LIQUIDITY_USD > 0 and (_num(t.get("liquidity")) or 0) < MIN_LIQUIDITY_USD:
+        return False
+    return True
+
+
 def fetch_new_tokens():
     """
-    Fetch tokens 0–15 minutes old from Birdeye and filter for minimum activity.
+    Fetch vetted post-launch tokens (MIN_AGE..MAX_AGE seconds old) from Birdeye,
+    sorted by SORT_BY desc, passing the volume / trade / holder minimums.
     """
     now = int(time.time())
-    min_recent = now - MAX_AGE_SECONDS
-    max_recent = now
-
     url = "https://public-api.birdeye.so/defi/v3/token/meme/list"
     headers = {"x-api-key": BIRDEYE_API_KEY}
 
-    params = {
-        "sort_by": "recent_listing_time",
-        "sort_type": "desc",
-        "limit": 100,
-        "offset": 0,
-        "min_recent_listing_time": min_recent,
-        "max_recent_listing_time": max_recent
-    }
-
     try:
-        resp = requests.get(url, headers=headers, params=params, timeout=10)
-        if not resp.ok:
-            return []
+        items = []
+        for page in range(BIRDEYE_MAX_PAGES):
+            params, _sent = build_birdeye_params(now, offset=page * BIRDEYE_PAGE_LIMIT)
+            resp = requests.get(url, headers=headers, params=params, timeout=10)
+            if not resp.ok:
+                if page == 0:
+                    print(f"[Bot D] Birdeye meme list HTTP {resp.status_code}")
+                    return []
+                break
+            page_items = (resp.json().get("data") or {}).get("items") or []
+            items.extend(page_items)
+            if len(page_items) < BIRDEYE_PAGE_LIMIT:
+                break
 
-        items = resp.json().get("data", {}).get("items", [])
         results = []
-
+        seen = set()
         for t in items:
+            if not isinstance(t, dict):
+                continue
             mint = t.get("address")
             # pump suffix filter removed – non-pump mints may now be added to ACTIVE_TOKENS
-            if not mint:  # was: if not mint or not mint.endswith("pump"):
+            if not mint or mint in seen:  # was: if not mint or not mint.endswith("pump"):
                 continue
 
-            listed = t.get("recent_listing_time")
-            if not listed:
+            if not passes_quality_filters(t, now):
                 continue
+            seen.add(mint)
 
-            age = now - int(listed)
-            if age > MAX_AGE_SECONDS:
-                continue
-
-            # ---------- Activity filters ----------
-            # Using fields present in the Birdeye meme list response
-            trade_30m = t.get("trade_30m_count") or 0
-            volume_30m = t.get("volume_30m_usd") or 0
-            liquidity = t.get("liquidity") or 0
-
-            # Require at least some recent trading activity
-            if trade_30m < 8 and volume_30m < 150:
-                continue
-
-            # Optional: skip tokens with extremely low liquidity
-            if liquidity < 0.5:
-                continue
-
+            listed = int(_num(t.get("recent_listing_time")))
             meme = t.get("meme_info", {}) or {}
             creator = meme.get("creator") or "unknown"
 
             created_at = meme.get("created_at", {}) or {}
-            mint_ts = created_at.get("block_time") or int(listed)
+            mint_ts = created_at.get("block_time") or listed
 
             results.append({
                 "mint": mint,
                 "creator": creator,
                 "ts": int(mint_ts),
+                "listed": listed,
+                "volume_30m_usd": _num(t.get("volume_30m_usd")),
+                "trade_30m_count": _num(t.get("trade_30m_count")),
+                "holder": _num(t.get("holder")),
+                "market_cap": _num(t.get("market_cap")),
+                "liquidity": _num(t.get("liquidity")),
+                "progress_percent": _num(meme.get("progress_percent")),
             })
 
         return results
@@ -205,18 +288,42 @@ def fetch_new_tokens():
 # Redis helpers
 # ---------------------------------------
 
-def add_active_token(mint, creator, ts):
+QUALITY_META_FIELDS = ("volume_30m_usd", "trade_30m_count", "holder", "market_cap", "liquidity", "progress_percent")
+
+
+def _quality_fields(token):
+    """Compact discovery-time quality snapshot (missing values stored as empty string)."""
+    out = {}
+    for k in QUALITY_META_FIELDS:
+        v = token.get(k)
+        if v is None:
+            out[k] = ""
+        elif k in ("trade_30m_count", "holder"):
+            out[k] = int(v)
+        else:
+            out[k] = round(float(v), 4)
+    return out
+
+
+def add_active_token(mint, creator, ts, token=None):
+    token = token or {}
     added_at = int(time.time())
+    quality = _quality_fields(token)
     r.sadd(ACTIVE_TOKENS, mint)
     meta_key = f"TOKEN_METADATA:{mint}"
-    r.hset(meta_key, mapping={
+    mapping = {
         "mint": mint,
         "creator": creator,
         "ts": ts,
         "added_at": added_at,
         "ticks": 0,
         "sol_volume": 0,
-    })
+        "discovery_source": "birdeye",
+    }
+    if token.get("listed"):
+        mapping["listed"] = int(token["listed"])
+    mapping.update(quality)
+    r.hset(meta_key, mapping=mapping)
     r.expire(meta_key, TOKEN_METADATA_TTL_SEC)
 
     # keep any ticks already counted for this mint before it was (re)added
@@ -227,12 +334,14 @@ def add_active_token(mint, creator, ts):
         "sol_volume": prev.get("sol_volume", 0.0),
     }
 
-    r.rpush(STREAM_DISCOVERY, json.dumps({
+    event = {
         "type": "new_token",
         "mint": mint,
         "creator": creator,
-        "ts": ts
-    }))
+        "ts": ts,
+    }
+    event.update(quality)
+    r.rpush(STREAM_DISCOVERY, json.dumps(event))
     r.ltrim(STREAM_DISCOVERY, -STREAM_DISCOVERY_MAX, -1)
 
 def cleanup_old_tokens():
@@ -293,6 +402,14 @@ def early_discard_quiet_tokens():
 
 def run_discovery():
     print("[Bot D] Birdeye discovery bot started")
+    _params, _sent = build_birdeye_params(int(time.time()))
+    print(
+        f"[Bot D] config: age={MIN_AGE_SECONDS}-{MAX_AGE_SECONDS}s max_active={MAX_ACTIVE_TOKENS} "
+        f"sort_by={SORT_BY} desc min_volume_30m_usd={MIN_VOLUME_30M_USD:g} "
+        f"min_trade_30m_count={MIN_TRADE_30M_COUNT} min_holder={MIN_HOLDER} "
+        f"min_liquidity_usd={MIN_LIQUIDITY_USD:g}{'' if MIN_LIQUIDITY_USD > 0 else ' (not enforced)'} "
+        f"server_filters={','.join(_sent) or 'none'} (all checks re-applied client-side)"
+    )
     last_early_check = time.time()
 
     while True:
@@ -313,9 +430,14 @@ def run_discovery():
                 continue
 
             if not r.sismember(ACTIVE_TOKENS, mint):
-                add_active_token(mint, t["creator"], t["ts"])
+                add_active_token(mint, t["creator"], t["ts"], t)
                 kind = "pump" if mint.endswith("pump") else "non-pump"
-                print(f"[Bot D] NEW TOKEN → {mint} ({kind})")
+                age = int(time.time()) - int(t.get("listed") or t["ts"])
+                print(
+                    f"[Bot D] NEW TOKEN → {mint} ({kind}) age={age}s "
+                    f"vol30m={(t.get('volume_30m_usd') or 0):.0f} trades30m={int(t.get('trade_30m_count') or 0)} "
+                    f"holders={int(t.get('holder') or 0)}"
+                )
 
         ingest_new_ticks()
         cleanup_old_tokens()

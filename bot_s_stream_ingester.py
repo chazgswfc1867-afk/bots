@@ -885,6 +885,10 @@ def normalize_pumpfun_swap(event: dict) -> tuple[dict | None, str]:
 # dropped while waiting for Bot D / the ACTIVE_TOKENS cache refresh.
 # Launch mints are NEVER added to ACTIVE_TOKENS (Bot D counts SCARD ACTIVE_TOKENS against
 # its 12-slot cap). They are tracked in the HELIUS_LAUNCH_TOKENS hash and TOKEN_METADATA:{mint}.
+# Optional paper-test switch: BOT_S_ENABLE_LAUNCH_LANE=0 disables admitting new mints to the
+# Helius launch lane (ACTIVE_TOKENS ingestion is unaffected). Default "1" = unchanged behaviour.
+ENABLE_LAUNCH_LANE = os.getenv("BOT_S_ENABLE_LAUNCH_LANE", "1").strip().lower() not in ("0", "false", "no", "off")
+
 HELIUS_LAUNCH_TOKENS = "HELIUS_LAUNCH_TOKENS"   # Redis HASH mint -> JSON record
 HELIUS_LAUNCH_EVENTS = "HELIUS_LAUNCH_EVENTS"   # Redis LIST of launch / lane-exit events
 HELIUS_LAUNCH_EVENTS_MAX = 1000   # diagnostic-only launch / lane-exit events
@@ -1081,6 +1085,9 @@ def _make_lane_room(now: float):
 
 def admit_helius_launches(event: dict) -> list:
     """Detect launches in this tx and admit new mints to the fast lane. Returns detected launches."""
+    if not ENABLE_LAUNCH_LANE:
+        # Launch lane paused: do not detect/admit launches or queue launch-lane Redis writes.
+        return []
     launches = detect_pumpfun_launches(event)
     if not launches:
         return []
@@ -1138,7 +1145,7 @@ def admit_helius_launches(event: dict) -> list:
 
 
 def lane_active_mints() -> set:
-    if not helius_launch_lanes:
+    if not ENABLE_LAUNCH_LANE or not helius_launch_lanes:
         return set()
     prune_launch_lanes()
     return set(helius_launch_lanes.keys())
@@ -1462,6 +1469,7 @@ async def print_stats_loop():
 
 async def run_stream_ingester():
     print("[Bot S] Stream ingester starting (no pump suffix filter + v1 + sampler + dedupe + cached ACTIVE_TOKENS + decoupled reader)...")
+    print(f"[Bot S] launch lane: {'enabled' if ENABLE_LAUNCH_LANE else 'disabled'}")
     print(f"[Bot S] Connecting to Helius WS: {redact_url(HELIUS_WS_URL)}")
 
     try:
@@ -1481,9 +1489,10 @@ async def run_stream_ingester():
         asyncio.create_task(redis_writer_loop()),
         asyncio.create_task(frame_processor_loop()),
         asyncio.create_task(print_stats_loop()),
-        asyncio.create_task(launch_redis_writer_loop()),
-        asyncio.create_task(launch_lane_prune_loop()),
     ]
+    if ENABLE_LAUNCH_LANE:
+        bg_tasks.append(asyncio.create_task(launch_redis_writer_loop()))
+        bg_tasks.append(asyncio.create_task(launch_lane_prune_loop()))
 
     delay = 5
 
