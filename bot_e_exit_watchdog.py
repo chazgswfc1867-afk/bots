@@ -2,6 +2,7 @@
 
 import os
 import json
+import math
 import time
 from datetime import datetime, timezone
 from collections import deque
@@ -18,6 +19,12 @@ YOUR_PASSWORD = os.getenv("YOUR_PASSWORD")
 STREAM_TICKS = "STREAM_TICKS"
 POSITIONS_KEY = "QUEUE_POSITIONS"
 QUEUE_SELL = "QUEUE_SELL"
+
+# LP withdrawals at or below this signed SOL amount are treated as rug pulls.
+LP_RUG_SOL_THRESHOLD = float(os.getenv("BOT_E_LP_RUG_SOL", "-20.0"))
+RUGGED_MINTS = "RUGGED_MINTS"        # Redis SET of mints whose liquidity was pulled
+DISCARDED_MINTS = "DISCARDED_MINTS"  # Bot D will not (re)admit mints in this SET
+RUGGED_MINTS_TTL_SEC = 3600
 
 # Seconds after entry before density_collapse / sell_pressure may fire.
 # Their 5s windows start empty, so the first couple of sells can trip them.
@@ -274,14 +281,43 @@ def push_sell_signal(mint: str, symbol: str, action: str, reason: str):
     print(f"[Bot E] → {action} pushed for {symbol} ({mint}) | {reason}")
 
 
+def get_lp_rug_amount(tick: dict) -> float | None:
+    """Return the SOL amount if tick is an LP rug pull, regardless of price."""
+    if tick.get("type") != "lp_event":
+        return None
+    value = tick.get("sol_amount")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if math.isfinite(amount) and amount <= LP_RUG_SOL_THRESHOLD:
+        return amount
+    return None
+
+
+def blacklist_rugged_mint(mint: str):
+    # The exit is pushed first; a blacklist failure must not break the loop.
+    try:
+        for key in (RUGGED_MINTS, DISCARDED_MINTS):
+            r.sadd(key, mint)
+            r.expire(key, RUGGED_MINTS_TTL_SEC)
+    except Exception as e:
+        print(f"[Bot E] Failed to blacklist rugged mint {mint} in Redis: {e}")
+
+
 # ---------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------
 
 def run_exit_watchdog():
     print("[Bot E] Flow-based exit watchdog starting...")
+    print(f"[Bot E] config: lp_rug_sol={LP_RUG_SOL_THRESHOLD:g} "
+          f"(lp_event sol_amount <= {LP_RUG_SOL_THRESHOLD:g} SOL triggers immediate FULL_EXIT)")
 
     exit_states: dict[str, ExitMetricState] = {}
+    rugged_mints: set[str] = set()
     exiting_mints: set[str] = set()          # ← NEW: mints we have already sent FULL_EXIT for
     last_signal_ts: dict[str, int] = {}      # ← NEW: simple per-mint cooldown
     tick_cursor = TickStreamReader("Bot E")  # start at 0-0, like the previous index 0
@@ -323,6 +359,24 @@ def run_exit_watchdog():
                 exit_states[mint] = ExitMetricState(mint, entry_ts, entry_price)
                 print(f"[Bot E] Tracking new position → {mint}")
 
+            def exit_rugged_position(mint):
+                # The buy may have been recorded after this cycle's snapshot.
+                pos = next((p for p in positions if p.get("mint") == mint), None)
+                if pos is None:
+                    pos = next((p for p in load_open_positions() if p.get("mint") == mint), None)
+                if pos is None or mint in exiting_mints:
+                    return
+                push_sell_signal(mint, pos.get("symbol", "UNKNOWN"), "FULL_EXIT", "lp_rug_pull")
+                exiting_mints.add(mint)
+                last_signal_ts[mint] = int(time.time())
+                exit_states.pop(mint, None)
+
+            # A position opened after its mint was rugged (or an exit that failed
+            # to queue) must still exit immediately, even if no further ticks arrive.
+            for mint in list(exit_states):
+                if mint in rugged_mints and mint not in exiting_mints:
+                    exit_rugged_position(mint)
+
             # Process new ticks
             for raw in tick_cursor.iter_available(r):
                 if not raw:
@@ -331,6 +385,18 @@ def run_exit_watchdog():
                 try:
                     tick = json.loads(raw)
                 except Exception:
+                    continue
+
+                if tick.get("type") == "lp_event":
+                    rug_mint = tick.get("mint")
+                    rug_amount = get_lp_rug_amount(tick)
+                    if isinstance(rug_mint, str) and rug_mint and rug_amount is not None:
+                        rugged_mints.add(rug_mint)
+                        print(f"[Bot E] LP RUG detected → {rug_mint} | sol_amount={rug_amount:g}")
+                        try:
+                            exit_rugged_position(rug_mint)
+                        finally:
+                            blacklist_rugged_mint(rug_mint)
                     continue
 
                 if tick.get("type") != "swap_tick":

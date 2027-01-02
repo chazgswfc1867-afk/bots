@@ -69,6 +69,7 @@ sys.stderr.reconfigure(encoding='utf-8')
 # Base token (what you spend) and output token (what you buy)
 BASE_MINT = os.getenv("BASE_MINT", "So11111111111111111111111111111111111111112")  # SOL
 SLIPPAGE_BPS = int(os.getenv("SLIPPAGE_BPS", "10000"))  # Was 50%, increased to 100%
+ONLY_DIRECT_ROUTES = os.getenv("BOT_C_ONLY_DIRECT_ROUTES", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # Wallet
 PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY")  # base58 or seed phrase export
@@ -197,6 +198,8 @@ def get_jupiter_quote(input_mint: str, output_mint: str, amount_in: int, slippag
         "swapMode": "ExactIn",
         "restrictIntermediateTokens": "true"
     }
+    if ONLY_DIRECT_ROUTES:
+        params["onlyDirectRoutes"] = "true"
 
     headers = {
         "x-api-key": JUPITER_API_KEY
@@ -666,7 +669,8 @@ def fetch_latest_diff_snapshot(mint: str):
 def run_buyer():
     print("[Bot C] Buyer worker started")
     print(f"[Bot C] Buy size: {resolve_buy_lamports()} lamports "
-          f"({resolve_buy_lamports() / 1e9:.4f} SOL); hard cap {MAX_BUY_LAMPORTS} lamports ({MAX_BUY_SOL} SOL) per buy")
+          f"({resolve_buy_lamports() / 1e9:.4f} SOL); hard cap {MAX_BUY_LAMPORTS} lamports ({MAX_BUY_SOL} SOL) per buy; "
+          f"slippage={SLIPPAGE_BPS} bps; only_direct_routes={'yes' if ONLY_DIRECT_ROUTES else 'no'}")
 
     while True:
 

@@ -99,10 +99,13 @@ PARTIAL_EXIT_FRACTION = float(os.getenv("PARTIAL_EXIT_FRACTION", "0.33"))
 # Automatic sell retries (Bot F).
 # Total attempts per SELL signal = 1 initial attempt + SELL_MAX_RETRIES retries.
 SELL_MAX_RETRIES = int(os.getenv("SELL_MAX_RETRIES", "3"))
-SELL_RETRY_DELAY_SECONDS = float(os.getenv("SELL_RETRY_DELAY_SECONDS", "3"))
+SELL_RETRY_DELAY_SECONDS = float(os.getenv("SELL_RETRY_DELAY_SECONDS", "0.75"))
 # Slippage widens modestly on each retry: SLIPPAGE_BPS, +step, +2*step, ... capped.
 SELL_RETRY_SLIPPAGE_STEP_BPS = int(os.getenv("SELL_RETRY_SLIPPAGE_STEP_BPS", "500"))
 SELL_MAX_SLIPPAGE_BPS = int(os.getenv("SELL_MAX_SLIPPAGE_BPS", "9000"))
+SELL_URGENT_SLIPPAGE_BPS = int(os.getenv("SELL_URGENT_SLIPPAGE_BPS", "2500"))
+SELL_URGENT_SLIPPAGE_BPS = min(SELL_URGENT_SLIPPAGE_BPS, SELL_MAX_SLIPPAGE_BPS)
+URGENT_SELL_REASONS = {"from_entry_stop", "lp_rug_pull"}
 
 
 QUEUE_SELL = "QUEUE_SELL"
@@ -412,8 +415,14 @@ def wallet_token_delta_raw(tx_json, mint, owner_str):
         return None, None
 
 
-def sell_slippage_for_attempt(attempt: int) -> int:
+def sell_slippage_for_attempt(attempt: int, reason: str = "") -> int:
     """Slippage (bps) for a 0-based sell attempt; widens modestly per retry, capped."""
+    # Bot E joins simultaneous exit reasons with "+", e.g. "drawdown+from_entry_stop".
+    reasons = {part.strip() for part in str(reason or "").split("+")}
+    if reasons & URGENT_SELL_REASONS:
+        start = min(max(SLIPPAGE_BPS, SELL_URGENT_SLIPPAGE_BPS), SELL_MAX_SLIPPAGE_BPS)
+        bps = start + max(0, int(attempt)) * SELL_RETRY_SLIPPAGE_STEP_BPS
+        return int(min(bps, SELL_MAX_SLIPPAGE_BPS))
     bps = SLIPPAGE_BPS + max(0, int(attempt)) * SELL_RETRY_SLIPPAGE_STEP_BPS
     cap = max(SLIPPAGE_BPS, SELL_MAX_SLIPPAGE_BPS)
     return int(min(bps, cap))
@@ -596,6 +605,12 @@ def log_execute_this_sell(symbol, mint, amount_in, quote, action, reason):
 
 def run_seller():
     print("[Bot F] Seller worker started")
+    print(f"[Bot F] config: slippage={SLIPPAGE_BPS} bps "
+          f"sell_retry_delay={SELL_RETRY_DELAY_SECONDS:g}s "
+          f"sell_urgent_slippage={SELL_URGENT_SLIPPAGE_BPS} bps "
+          f"(urgent first attempt={sell_slippage_for_attempt(0, 'lp_rug_pull')} bps; "
+          f"reasons={','.join(sorted(URGENT_SELL_REASONS))}) "
+          f"sell_max_slippage={SELL_MAX_SLIPPAGE_BPS} bps")
 
     while True:
 
@@ -788,7 +803,7 @@ def run_seller():
                 elif amount_to_sell > bal_now:
                     amount_to_sell = bal_now
 
-            slippage_bps = sell_slippage_for_attempt(attempt)
+            slippage_bps = sell_slippage_for_attempt(attempt, reason)
             print(f"[Bot F] Sell attempt {attempt_no}/{total_attempts} for {symbol} — amount={amount_to_sell}, slippage={slippage_bps} bps")
 
             # --- fresh quote ---

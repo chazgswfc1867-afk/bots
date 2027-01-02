@@ -54,6 +54,7 @@ MIN_TRADE_30M_COUNT = _env_int("BOT_D_MIN_TRADE_30M_COUNT", 30)
 MIN_HOLDER = _env_int("BOT_D_MIN_HOLDER", 100)
 MIN_LIQUIDITY_USD = _env_float("BOT_D_MIN_LIQUIDITY_USD", 0)     # 0 = liquidity not enforced
 MIN_MARKET_CAP = _env_float("BOT_D_MIN_MARKET_CAP", 0.0)         # 0 = market cap not enforced
+REQUIRE_PUMP_SUFFIX = os.getenv("BOT_D_REQUIRE_PUMP_SUFFIX", "1").strip().lower() not in ("0", "false", "no", "off")
 BIRDEYE_MAX_FILTERS = 4
 BIRDEYE_PAGE_LIMIT = 100
 BIRDEYE_MAX_PAGES = 3
@@ -254,8 +255,9 @@ def fetch_new_tokens():
             if not isinstance(t, dict):
                 continue
             mint = t.get("address")
-            # pump suffix filter removed – non-pump mints may now be added to ACTIVE_TOKENS
-            if not mint or mint in seen:  # was: if not mint or not mint.endswith("pump"):
+            if not mint or mint in seen:
+                continue
+            if REQUIRE_PUMP_SUFFIX and not str(mint).endswith("pump"):
                 continue
 
             if not passes_quality_filters(t, now):
@@ -310,6 +312,8 @@ def _quality_fields(token):
 
 
 def add_active_token(mint, creator, ts, token=None):
+    if REQUIRE_PUMP_SUFFIX and not str(mint).endswith("pump"):
+        return
     token = token or {}
     added_at = int(time.time())
     quality = _quality_fields(token)
@@ -413,6 +417,7 @@ def run_discovery():
         f"min_trade_30m_count={MIN_TRADE_30M_COUNT} min_holder={MIN_HOLDER} "
         f"min_liquidity_usd={MIN_LIQUIDITY_USD:g}{'' if MIN_LIQUIDITY_USD > 0 else ' (not enforced)'} "
         f"min_mcap={('$' + format(MIN_MARKET_CAP, 'g')) if MIN_MARKET_CAP > 0 else 'off'} "
+        f"pump_only={'yes' if REQUIRE_PUMP_SUFFIX else 'no'} "
         f"server_filters={','.join(_sent) or 'none'} (all checks re-applied client-side)"
     )
     last_early_check = time.time()
@@ -425,6 +430,9 @@ def run_discovery():
 
         for t in tokens:
             mint = t["mint"]
+
+            if REQUIRE_PUMP_SUFFIX and not str(mint).endswith("pump"):
+                continue
 
             # Skip if we are already at the cap
             if r.scard(ACTIVE_TOKENS) >= MAX_ACTIVE_TOKENS:
